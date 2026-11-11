@@ -30,12 +30,12 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 use waterui_core::Environment;
-use waterui_graphics::cherenkov::{Display, FrameTime, Next};
-use waterui_graphics::cherenkov_cpu::Raster;
-use waterui_graphics::gpu::GpuContentRenderer;
-use waterui_graphics::wgpu;
+use waterui_graphics::backend::SceneView;
+use waterui_graphics::backend::cherenkov::Next;
+use waterui_graphics::backend::cherenkov_cpu::Raster;
+use waterui_graphics::gpu::{Display, FrameTime, GpuContentRenderer, wgpu};
 use waterui_graphics::{
-    GpuContentView, GpuRuntime, OffscreenRenderer, OffscreenSize, RedrawHandle, SceneView,
+    GpuContentView, GpuRuntime, OffscreenRenderer, OffscreenSize, RedrawHandle,
 };
 
 use crate::kitty::{KittyChannel, KittyImage, draw_placeholders};

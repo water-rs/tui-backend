@@ -653,7 +653,7 @@ impl waterui_graphics::GpuContent for ClearContent {
     fn setup(&mut self, _gpu: &waterui_graphics::gpu::Context<'_>) {}
 
     fn render(&mut self, frame: &mut waterui_graphics::gpu::Frame<'_>) {
-        use waterui_graphics::wgpu;
+        use waterui_graphics::gpu::wgpu;
         let mut encoder = frame
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
