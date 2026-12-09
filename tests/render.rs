@@ -690,13 +690,14 @@ impl waterui_graphics::GpuContent for ClearContent {
 #[test]
 fn gpu_surface_rasterizes_into_half_blocks() {
     let view = waterui_graphics::GpuView::new(ClearContent);
-    let mut fixture = Fixture::new(view, 4, 2);
-    let buf = fixture.render_buf(4, 2);
+    let mut fixture = Fixture::new(view, 6, 2);
+    let buf = fixture.render_buf(6, 2);
 
     if !fixture.renderer.gpu_available() {
+        let out = buffer_string(&buf);
         assert!(
-            buffer_string(&buf).contains("[gpu]"),
-            "expected placeholder without a GPU"
+            out.contains("[gpu]"),
+            "expected placeholder without a GPU, got:\n{out}"
         );
         return;
     }

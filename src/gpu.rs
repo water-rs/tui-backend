@@ -672,7 +672,7 @@ impl GpuState {
         let raster = self.raster.borrow();
         if raster.is_none() {
             let muted = Style::default().fg(theme.muted);
-            buf.set_stringn(clip.x, clip.y, "[gpu]", 5, muted);
+            buf.set_stringn(clip.x, clip.y, "[gpu]", usize::from(clip.width), muted);
             return;
         }
         let raster_ref = raster.as_ref().unwrap();
