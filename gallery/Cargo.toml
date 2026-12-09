@@ -1,0 +1,21 @@
+[package]
+name = "waterui-tui-gallery"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+waterui-tui = { path = ".." }
+waterui-catalog = { git = "https://github.com/water-rs/waterui", branch = "main", default-features = false, features = [
+    "containers",
+    "controls",
+    "effects",
+    "presentation",
+    "primitives",
+    "structure",
+] }
+
+[dev-dependencies]
+waterui-backend-core = { version = "0.5.2", default-features = false, features = ["offscreen-session"] }
+waterui-core = "0.5.1"
+waterui-tui = { path = "..", features = ["preview"] }

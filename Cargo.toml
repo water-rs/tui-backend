@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "gallery"]
+resolver = "3"
+
 [package]
 name = "waterui-tui"
 version = "0.0.0"
@@ -6,6 +10,20 @@ rust-version = "1.100"
 description = "Experimental terminal (TUI) backend for WaterUI"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[features]
+# Headless offscreen preview host (`water preview --backend tui`): rasterizes
+# the terminal buffer into RGBA frames through Cherenkov's CPU engine and
+# `waterui-text`'s system font collection.
+preview = [
+    "waterui-backend-core/offscreen-session",
+    "waterui-text/system-fonts",
+    "dep:accesskit",
+    "dep:thiserror",
+    "dep:waterui-preview-host",
+    "dep:waterui-preview-protocol",
+    "dep:waterui-resources",
+]
 
 [dependencies]
 waterui-core = "0.5.1"
@@ -34,6 +52,11 @@ waterui-graphics = { version = "0.5.1", default-features = false, features = ["c
 waterui-form = "0.5.1"
 waterui-navigation = "0.5.1"
 waterui-shape = { version = "0.5.1", default-features = false }
+accesskit = { version = "0.25", optional = true, default-features = false }
+thiserror = { version = "2", optional = true }
+waterui-preview-host = { version = "0.5.1", optional = true }
+waterui-preview-protocol = { version = "0.5.1", optional = true, features = ["input-event"] }
+waterui-resources = { version = "0.5.1", optional = true }
 nami = "0.14"
 executor-core = { version = "0.7.1", features = ["std"] }
 native-executor = "0.8.0"
@@ -79,8 +102,14 @@ waterui-internal = { git = "https://github.com/water-rs/waterui", branch = "main
 waterui-form = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-navigation = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-shape = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-preview-host = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-resources = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-macros = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
 suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
 waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }

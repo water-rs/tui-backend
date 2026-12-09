@@ -46,7 +46,11 @@ pub mod gradient;
 pub mod kitty;
 pub mod node;
 mod present;
+#[cfg(feature = "preview")]
+pub mod preview;
 mod probe;
+#[cfg(feature = "preview")]
+mod raster;
 mod renderer;
 mod scroll;
 pub mod style;
@@ -60,4 +64,4 @@ pub use node::{Node, PointerShape};
 pub use renderer::{TuiBackend, TuiRenderer};
 pub use scroll::{OnScroll, ScrollMetrics, ScrollOp};
 pub use submit::OnSubmit;
-pub use theme::install_terminal_theme;
+pub use theme::{install_terminal_theme, install_terminal_theme_for_scheme};
