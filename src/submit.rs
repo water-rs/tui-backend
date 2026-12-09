@@ -15,7 +15,10 @@
 
 use std::cell::RefCell;
 
-use waterui_core::handler::BoxedAction;
+use waterui_core::Environment;
+
+/// Type-erased callback invoked by [`OnSubmit`].
+pub type SubmitAction = Box<dyn FnMut(&Environment)>;
 
 /// Action invoked when the user presses `Enter` in a `TextField` or
 /// `SecureField` dispatched under this environment value.
@@ -23,11 +26,11 @@ use waterui_core::handler::BoxedAction;
 /// This is a TUI-backend concept: other backends ignore the payload, so an
 /// app that needs confirmation semantics everywhere should also place a real
 /// `Button` alongside the field.
-pub struct OnSubmit(pub RefCell<BoxedAction>);
+pub struct OnSubmit(pub RefCell<SubmitAction>);
 
 impl OnSubmit {
     /// Wraps a `FnMut(&Environment)` action.
-    pub fn new(action: impl FnMut(&waterui_core::Environment) + 'static) -> Self {
+    pub fn new(action: impl FnMut(&Environment) + 'static) -> Self {
         Self(RefCell::new(Box::new(action)))
     }
 }

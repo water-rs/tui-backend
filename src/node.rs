@@ -6,6 +6,7 @@
 //! points; the cell rect is materialized by [`Node::set_frame`].
 
 use std::cell::{Cell, RefCell};
+use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
@@ -16,27 +17,31 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as CellRect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use waterui_backend_core::Child;
+use waterui_controls::badge::BadgeValue;
 use waterui_controls::button::ButtonStyle;
+use waterui_controls::progress::ProgressStyle;
+use waterui_controls::slider::snap as snap_slider;
 use waterui_controls::toggle::ToggleStyle;
+use waterui_core::Environment;
 use waterui_core::Retain;
-use waterui_core::handler::BoxedAction;
+use waterui_core::handler::{BoxedAction, SharedAction};
 use waterui_core::id::Id;
 use waterui_core::layout::{
-    HorizontalAlignment, Layout, Point, ProposalSize, Rect as PtRect, Size, StretchAxis, SubView,
-    ViewDimensions, measure_layout,
+    HorizontalAlignment, Layout, LayoutError, Point, ProposalSize, Rect as PtRect, ResolvedExtent,
+    Size, StretchAxis, SubView, ViewDimensions, measure_layout, resolve_layout_extent,
 };
 use waterui_core::views::SharedAnyViews;
-use waterui_core::{AnyView, Environment};
 use waterui_form::secure::Secure;
-use waterui_graphics::Gradient;
 use waterui_graphics::WorkingColor;
-use waterui_internal::component::progress::ProgressStyle;
+use waterui_graphics::backend::draw::Paint;
 use waterui_layout::scroll::Axis as ScrollAxis;
 use waterui_layout::stack::Axis;
 use waterui_text::styled::StyledStr;
 
 use crate::gpu::GpuState;
-use crate::gradient::draw_gradient;
+use crate::gradient::draw_paint;
+use crate::renderer::TuiBackend;
 use crate::style::{Theme, chunk_style, tui_color};
 use crate::units::{LINE_HEIGHT, PT_PER_COL, PT_PER_ROW, cols_for, rows_for, to_cells};
 
@@ -75,6 +80,8 @@ pub struct FieldState {
     pub prompt: Computed<StyledStr>,
     /// Cursor position as a char index into the plain text.
     pub cursor: Cell<usize>,
+    /// Optional submit action configured on the field itself.
+    pub on_submit: Option<SharedAction>,
 }
 
 /// A live editable `SecureField` node — like [`FieldState`] but the binding
@@ -86,6 +93,8 @@ pub struct SecureState {
     pub value: Binding<Secure>,
     /// Cursor position as a char index into the secret.
     pub cursor: Cell<usize>,
+    /// Optional submit action configured on the field itself.
+    pub on_submit: Option<SharedAction>,
 }
 
 /// Per-tab chrome state for a [`Kind::Tabs`] node.
@@ -94,8 +103,8 @@ pub struct TabEntry {
     pub id: Id,
     /// Whether the tab can be selected.
     pub enabled: Computed<bool>,
-    /// Optional badge count drawn after the label.
-    pub badge: Option<Computed<i32>>,
+    /// Optional badge indicator drawn after the label.
+    pub badge: Option<Computed<BadgeValue>>,
 }
 
 /// A lazily populated container (`LazyContainer`) node.
@@ -103,7 +112,7 @@ pub struct LazyState {
     /// The layout algorithm placing the children.
     pub layout: Box<dyn Layout>,
     /// The view collection; retained so updates can rebuild children.
-    pub contents: SharedAnyViews<AnyView>,
+    pub contents: SharedAnyViews<Child<TuiBackend>>,
     /// The materialized children, rebuilt in place on collection updates.
     pub children: Rc<RefCell<Vec<Node>>>,
 }
@@ -166,7 +175,7 @@ pub enum Kind {
         /// Per-line paragraph alignment.
         alignment: Computed<HorizontalAlignment>,
         /// Maximum number of rendered lines.
-        line_limit: Option<usize>,
+        line_limit: Computed<Option<NonZeroUsize>>,
     },
     /// A clickable button. `children[0]` is the label node.
     Button {
@@ -174,6 +183,17 @@ pub enum Kind {
         action: RefCell<BoxedAction>,
         /// The requested button style.
         style: ButtonStyle,
+    },
+    /// A tappable link (`OSC 8` hyperlink). `children[0]` is the label node.
+    Link {
+        /// The destination URL string.
+        url: Computed<String>,
+    },
+    /// An expandable disclosure section. `children[0]` is the header,
+    /// `children[1]` is the body content.
+    Disclosure {
+        /// Whether the content is expanded.
+        expanded: Binding<bool>,
     },
     /// A boolean toggle. `children[0]` is the label node.
     Toggle {
@@ -192,18 +212,20 @@ pub enum Kind {
         /// The bound value.
         value: Binding<f64>,
         /// Allowed range.
-        range: RangeInclusive<f64>,
+        range: Computed<RangeInclusive<f64>>,
+        /// Optional step increment.
+        step: Computed<Option<f64>>,
         /// Track cell columns `[start, end)`, assigned during `set_frame`.
         track: Cell<(u16, u16)>,
     },
     /// A `[-] v [+]` stepper. `children[0]` is the label node.
     Stepper {
         /// The bound value.
-        value: Binding<i32>,
+        value: Binding<i64>,
         /// Increment per activation.
-        step: Computed<i32>,
+        step: Computed<i64>,
         /// Allowed range.
-        range: RangeInclusive<i32>,
+        range: Computed<RangeInclusive<i64>>,
         /// Optional formatted display value layered over the raw number.
         formatter: Option<Computed<StyledStr>>,
     },
@@ -249,8 +271,8 @@ pub enum Kind {
     Dynamic(Rc<RefCell<Node>>),
     /// Paints `children[0]`'s frame with a background color underneath.
     Background(Computed<WorkingColor>),
-    /// A linear/radial/angular gradient filling its frame.
-    Gradient(Gradient),
+    /// A resolved paint (gradient or shape fill) sampled into half-block cells.
+    Gradient(Computed<Paint>),
     /// GPU or engine-rendered content (images, gradients, shader surfaces,
     /// canvases) rasterized into the cell grid.
     Gpu(Box<GpuState>),
@@ -376,12 +398,41 @@ impl Node {
             Kind::Button { style, .. } => {
                 if let Some(label) = self.children.first_mut() {
                     let inset = if bordered(*style) { 2.0 } else { 0.0 };
-                    label.set_frame(frame.inset(0.0, 0.0, inset, 0.0));
+                    label.set_frame(frame.inset(0.0, inset, 0.0, inset));
+                }
+            }
+            Kind::Link { .. } => {
+                if let Some(label) = self.children.first_mut() {
+                    label.set_frame(frame);
+                }
+            }
+            Kind::Disclosure { expanded } => {
+                if let Some(header) = self.children.first_mut() {
+                    header.set_frame(PtRect::new(
+                        Point::new(frame.x() + 2.0, frame.y()),
+                        Size::new((frame.width() - 2.0).max(0.0), LINE_HEIGHT),
+                    ));
+                }
+                if let Some(content) = self.children.get_mut(1) {
+                    if expanded.snapshot() {
+                        content.set_frame(PtRect::new(
+                            Point::new(frame.x() + 2.0, frame.y() + LINE_HEIGHT),
+                            Size::new(
+                                (frame.width() - 2.0).max(0.0),
+                                (frame.height() - LINE_HEIGHT).max(0.0),
+                            ),
+                        ));
+                    } else {
+                        content.set_frame(PtRect::new(
+                            Point::new(frame.x(), frame.y() + LINE_HEIGHT),
+                            Size::zero(),
+                        ));
+                    }
                 }
             }
             Kind::Toggle { .. } => {
                 if let Some(label) = self.children.first_mut() {
-                    label.set_frame(frame.inset(0.0, 0.0, 4.0, 0.0));
+                    label.set_frame(frame.inset(0.0, 4.0, 0.0, 0.0));
                 }
             }
             Kind::Slider { track, .. } => {
@@ -609,7 +660,7 @@ impl Node {
                 draw_text(
                     &content.snapshot(),
                     alignment.snapshot(),
-                    *line_limit,
+                    line_limit.snapshot().map(NonZeroUsize::get),
                     &TextGeometry {
                         origin: (fx, fy),
                         frame_width: frame.width,
@@ -641,15 +692,18 @@ impl Node {
             }
             Kind::Button { style, .. } => {
                 draw_button_chrome(*style, focused, area, buf, ctx);
-                if *style == ButtonStyle::Link
-                    && let Some(target) = self
-                        .env
-                        .get::<waterui_internal::component::link::LinkTarget>()
-                {
-                    ctx.links
-                        .borrow_mut()
-                        .push((area, target.0.snapshot().into_string()));
+            }
+            Kind::Link { url } => {
+                draw_button_chrome(ButtonStyle::Link, focused, area, buf, ctx);
+                ctx.links.borrow_mut().push((area, url.snapshot()));
+            }
+            Kind::Disclosure { expanded } => {
+                let glyph = if expanded.snapshot() { "▾" } else { "▸" };
+                let mut style = ctx.theme.text();
+                if focused {
+                    style = style.fg(ctx.theme.accent).add_modifier(Modifier::BOLD);
                 }
+                buf.set_stringn(area.x, area.y, glyph, 1, style);
             }
             Kind::Toggle { value, style } => {
                 let on = value.snapshot();
@@ -685,7 +739,9 @@ impl Node {
                 value,
                 range,
                 track,
+                ..
             } => {
+                let range = range.snapshot();
                 let (x0, x1) = track.get();
                 let span = *range.end() - *range.start();
                 let frac = if span.abs() > f64::EPSILON {
@@ -717,11 +773,12 @@ impl Node {
                 formatter,
                 ..
             } => {
+                let range = range.snapshot();
                 let shown = formatter
                     .as_ref()
                     .map(|f| f.snapshot().to_plain().into_string())
                     .unwrap_or_else(|| format!("{}", value.snapshot()));
-                let digits = (shown.width() as u16).max(stepper_digits(range));
+                let digits = (shown.width() as u16).max(stepper_digits(&range));
                 let cluster = 3 + 1 + digits + 1 + 3;
                 let cx = (area.x + area.width).saturating_sub(cluster);
                 let mut style = ctx.theme.text();
@@ -747,9 +804,9 @@ impl Node {
             Kind::Background(color) => {
                 buf.set_style(area, Style::default().bg(tui_color(color.snapshot())));
             }
-            Kind::Gradient(gradient) => {
-                draw_gradient(
-                    gradient,
+            Kind::Gradient(paint) => {
+                draw_paint(
+                    &paint.snapshot(),
                     (fx, fy),
                     (frame.width, frame.height),
                     area,
@@ -788,14 +845,24 @@ impl Node {
                         buf.set_style(label, Style::default().fg(ctx.theme.muted));
                     }
                     if let Some(badge) = &entry.badge {
-                        let text = format!(" {}", badge.snapshot());
-                        buf.set_stringn(
-                            label.x + label.width,
-                            label.y,
-                            text,
-                            usize::from(area.right().saturating_sub(label.x + label.width)),
-                            Style::default().fg(ctx.theme.muted),
-                        );
+                        let text = match badge.snapshot() {
+                            BadgeValue::Hidden => None,
+                            BadgeValue::Dot => Some(" •".to_owned()),
+                            BadgeValue::Count(0) => None,
+                            BadgeValue::Count(n) => Some(format!(" {n}")),
+                            BadgeValue::Text(t) => {
+                                Some(format!(" {}", t.content().snapshot().to_plain()))
+                            }
+                        };
+                        if let Some(text) = text {
+                            buf.set_stringn(
+                                label.x + label.width,
+                                label.y,
+                                text,
+                                usize::from(area.right().saturating_sub(label.x + label.width)),
+                                Style::default().fg(ctx.theme.muted),
+                            );
+                        }
                     }
                 }
             }
@@ -845,6 +912,16 @@ impl Node {
                 let inner = (shift.0 - ox, shift.1 - oy);
                 for child in &self.children {
                     child.render_shifted(buf, ctx, area, inner);
+                }
+            }
+            Kind::Disclosure { expanded } => {
+                if let Some(header) = self.children.first() {
+                    header.render_shifted(buf, ctx, clip, shift);
+                }
+                if expanded.snapshot()
+                    && let Some(content) = self.children.get(1)
+                {
+                    content.render_shifted(buf, ctx, clip, shift);
                 }
             }
             Kind::Tabs { selection, tabs } => {
@@ -945,7 +1022,15 @@ impl Node {
                 Kind::Button { action, .. }
                     if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) =>
                 {
-                    (action.borrow_mut())(&self.env);
+                    if let Err(error) = (action.borrow_mut())(&self.env) {
+                        tracing::warn!("button action extraction failed: {error}");
+                    }
+                    true
+                }
+                Kind::Disclosure { expanded }
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) =>
+                {
+                    expanded.set(!expanded.snapshot());
                     true
                 }
                 Kind::Toggle { value, .. }
@@ -955,32 +1040,60 @@ impl Node {
                     true
                 }
                 Kind::Field(field) => {
-                    if key.code == KeyCode::Enter
-                        && let Some(submit) = self.env.get::<crate::OnSubmit>()
-                    {
-                        (submit.0.borrow_mut())(&self.env);
-                        return true;
+                    if key.code == KeyCode::Enter {
+                        if let Some(submit) = &field.on_submit {
+                            if let Err(error) = submit.call(&self.env) {
+                                tracing::warn!("field submit extraction failed: {error}");
+                            }
+                            return true;
+                        }
+                        if let Some(submit) = self.env.get::<crate::OnSubmit>() {
+                            (submit.0.borrow_mut())(&self.env);
+                            return true;
+                        }
                     }
                     field_key(field, key)
                 }
                 Kind::Secure(state) => {
-                    if key.code == KeyCode::Enter
-                        && let Some(submit) = self.env.get::<crate::OnSubmit>()
-                    {
-                        (submit.0.borrow_mut())(&self.env);
-                        return true;
+                    if key.code == KeyCode::Enter {
+                        if let Some(submit) = &state.on_submit {
+                            if let Err(error) = submit.call(&self.env) {
+                                tracing::warn!("secure field submit extraction failed: {error}");
+                            }
+                            return true;
+                        }
+                        if let Some(submit) = self.env.get::<crate::OnSubmit>() {
+                            (submit.0.borrow_mut())(&self.env);
+                            return true;
+                        }
                     }
                     secure_key(state, key)
                 }
-                Kind::Slider { value, range, .. } => {
-                    let step = (*range.end() - *range.start()) / 20.0;
+                Kind::Slider {
+                    value,
+                    range,
+                    step: slider_step,
+                    ..
+                } => {
+                    let range = range.snapshot();
+                    let configured_step = slider_step.snapshot();
+                    let step =
+                        configured_step.unwrap_or_else(|| (*range.end() - *range.start()) / 20.0);
                     match key.code {
                         KeyCode::Left | KeyCode::Down | KeyCode::Char('-') => {
-                            value.set((value.snapshot() - step).max(*range.start()));
+                            value.set(snap_slider(
+                                value.snapshot() - step,
+                                &range,
+                                configured_step,
+                            ));
                             true
                         }
                         KeyCode::Right | KeyCode::Up | KeyCode::Char('+') => {
-                            value.set((value.snapshot() + step).min(*range.end()));
+                            value.set(snap_slider(
+                                value.snapshot() + step,
+                                &range,
+                                configured_step,
+                            ));
                             true
                         }
                         KeyCode::Home => {
@@ -996,17 +1109,20 @@ impl Node {
                 }
                 Kind::Stepper {
                     value, step, range, ..
-                } => match key.code {
-                    KeyCode::Left | KeyCode::Char('-') => {
-                        value.set((value.snapshot() - step.snapshot()).max(*range.start()));
-                        true
+                } => {
+                    let range = range.snapshot();
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('-') => {
+                            value.set((value.snapshot() - step.snapshot()).max(*range.start()));
+                            true
+                        }
+                        KeyCode::Right | KeyCode::Char('+') => {
+                            value.set((value.snapshot() + step.snapshot()).min(*range.end()));
+                            true
+                        }
+                        _ => false,
                     }
-                    KeyCode::Right | KeyCode::Char('+') => {
-                        value.set((value.snapshot() + step.snapshot()).min(*range.end()));
-                        true
-                    }
-                    _ => false,
-                },
+                }
                 Kind::Scroll(scroll) => {
                     let page = i32::from(self.frame.get().height.saturating_sub(1));
                     let v = matches!(scroll.axis, ScrollAxis::Vertical | ScrollAxis::All);
@@ -1214,6 +1330,8 @@ impl Node {
             Kind::Dynamic(slot) => slot.borrow().pointer_shape_at_inner(col, row),
             Kind::Field(_) | Kind::Secure(_) => descend(col, row).or(Some(PointerShape::Text)),
             Kind::Button { .. }
+            | Kind::Link { .. }
+            | Kind::Disclosure { .. }
             | Kind::Toggle { .. }
             | Kind::Slider { .. }
             | Kind::Stepper { .. }
@@ -1269,20 +1387,28 @@ impl Node {
         }
         match &mut self.kind {
             Kind::Button { action, .. } if !drag => {
-                (action.borrow_mut())(&self.env);
+                if let Err(error) = (action.borrow_mut())(&self.env) {
+                    tracing::warn!("button action extraction failed: {error}");
+                }
+            }
+            Kind::Disclosure { expanded } if !drag && row == i32::from(area.y) => {
+                expanded.set(!expanded.snapshot());
             }
             Kind::Toggle { value, .. } if !drag => value.set(!value.snapshot()),
             Kind::Slider {
                 value,
                 range,
+                step,
                 track,
             } => {
+                let range = range.snapshot();
                 let (x0, x1) = track.get();
                 let width = i32::from(x1) - i32::from(x0);
                 if width > 0 {
                     let frac =
                         ((col - i32::from(x0)) as f64 / f64::from(width - 1)).clamp(0.0, 1.0);
-                    value.set(range.start() + frac * (range.end() - range.start()));
+                    let raw = range.start() + frac * (range.end() - range.start());
+                    value.set(snap_slider(raw, &range, step.snapshot()));
                 }
             }
             Kind::Stepper {
@@ -1291,11 +1417,12 @@ impl Node {
                 range,
                 formatter,
             } if !drag => {
+                let range = range.snapshot();
                 let shown = formatter
                     .as_ref()
                     .map(|f| f.snapshot().to_plain().width() as u16)
                     .unwrap_or(0);
-                let digits = shown.max(stepper_digits(range));
+                let digits = shown.max(stepper_digits(&range));
                 let cluster = 3 + 1 + digits + 1 + 3;
                 let cx = i32::from(area.x) + i32::from(area.width) - i32::from(cluster);
                 let minus = (cx..cx + 3).contains(&col);
@@ -1356,7 +1483,11 @@ impl SubView for Node {
                 content,
                 line_limit,
                 ..
-            } => measure_text(&content.snapshot(), *line_limit, proposal.width),
+            } => measure_text(
+                &content.snapshot(),
+                line_limit.snapshot().map(NonZeroUsize::get),
+                proposal.width,
+            ),
             Kind::Button { style, .. } => {
                 let label = self
                     .children
@@ -1367,6 +1498,31 @@ impl SubView for Node {
                     Size::new(label.width + 4.0, label.height.max(LINE_HEIGHT))
                 } else {
                     label
+                }
+            }
+            Kind::Link { .. } => self
+                .children
+                .first()
+                .map(|child| child.measure(proposal).size)
+                .unwrap_or_default(),
+            Kind::Disclosure { expanded } => {
+                let header = self
+                    .children
+                    .first()
+                    .map(|child| child.measure(proposal).size)
+                    .unwrap_or_default();
+                let header_w = header.width + 2.0;
+                if expanded.snapshot()
+                    && let Some(content) = self.children.get(1)
+                {
+                    let inner_proposal = ProposalSize::new(
+                        proposal.width.map(|w| (w - 2.0).max(0.0)),
+                        proposal.height.map(|h| (h - LINE_HEIGHT).max(0.0)),
+                    );
+                    let body = content.measure(inner_proposal).size;
+                    Size::new(header_w.max(body.width + 2.0), LINE_HEIGHT + body.height)
+                } else {
+                    Size::new(header_w, header.height.max(LINE_HEIGHT))
                 }
             }
             Kind::Toggle { .. } => {
@@ -1409,6 +1565,7 @@ impl SubView for Node {
                 Size::new(labels + 3.0 + 8.0, LINE_HEIGHT)
             }
             Kind::Stepper { range, .. } => {
+                let range = range.snapshot();
                 let label = self
                     .children
                     .first()
@@ -1420,7 +1577,7 @@ impl SubView for Node {
                     })
                     .unwrap_or(0.0);
                 Size::new(
-                    label + 2.0 + f32::from(stepper_digits(range)) + 8.0,
+                    label + 2.0 + f32::from(stepper_digits(&range)) + 8.0,
                     LINE_HEIGHT,
                 )
             }
@@ -1524,6 +1681,36 @@ impl SubView for Node {
             }
         };
         ViewDimensions::new(size)
+    }
+
+    fn resolve_extent(
+        &self,
+        bounds: PtRect,
+        proposal: ProposalSize,
+    ) -> Result<ResolvedExtent, LayoutError> {
+        match &self.kind {
+            Kind::Container(layout) => resolve_layout_extent(
+                layout.as_ref(),
+                bounds,
+                proposal,
+                &Self::child_refs(&self.children),
+            ),
+            Kind::Lazy(state) => {
+                let children = state.children.borrow();
+                resolve_layout_extent(
+                    state.layout.as_ref(),
+                    bounds,
+                    proposal,
+                    &Self::child_refs(&children),
+                )
+            }
+            Kind::Dynamic(slot) => slot.borrow().resolve_extent(bounds, proposal),
+            Kind::Background(_) => self.children.first().map_or_else(
+                || ResolvedExtent::centred(bounds, Size::zero()),
+                |child| child.resolve_extent(bounds, proposal),
+            ),
+            _ => ResolvedExtent::centred(bounds, self.measure(proposal).size),
+        }
     }
 
     fn stretch_axis(&self) -> StretchAxis {
@@ -1830,8 +2017,8 @@ fn visible(x: i32, y: i32, width: u16, height: u16, clip: CellRect) -> CellRect 
 }
 
 /// Display width for a stepper's value: enough digits for both range ends.
-fn stepper_digits(range: &RangeInclusive<i32>) -> u16 {
-    let digits = |v: i32| v.unsigned_abs().checked_ilog10().unwrap_or(0) as u16 + 1;
+fn stepper_digits(range: &RangeInclusive<i64>) -> u16 {
+    let digits = |v: i64| v.unsigned_abs().checked_ilog10().unwrap_or(0) as u16 + 1;
     let sign = u16::from(*range.start() < 0 || *range.end() < 0);
     digits(*range.start()).max(digits(*range.end())) + sign
 }

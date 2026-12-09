@@ -1,27 +1,38 @@
 //! Sampling of a [`Gradient`] leaf's [`Paint`] onto the terminal cell grid.
 //!
-//! `Gradient` carries its paint in unit space (mesh gradients stay on the
-//! engine path and reach this backend as a `SceneView`). A terminal has no
-//! pixel fill primitive, so each cell is drawn as `▀`: its foreground is the
-//! color sampled at the top half of the cell and its background the color
-//! sampled at the bottom half, yielding two gradient rows per terminal row.
+//! `Gradient` resolves in an [`Environment`] to a live [`Paint`] in unit space.
+//! A terminal has no pixel fill primitive, so each cell is drawn as `▀`: its
+//! foreground is the color sampled at the top half of the cell and its
+//! background the color sampled at the bottom half, yielding two gradient rows
+//! per terminal row.
 
+use nami::Signal;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as CellRect;
 use ratatui::style::{Color, Style};
+use waterui_core::Environment;
+use waterui_graphics::backend::draw::{ColorStop, Extend, Paint};
 use waterui_graphics::color::working::lerp;
-use waterui_graphics::draw::{ColorStop, Extend, Paint};
 use waterui_graphics::{Gradient, WorkingColor};
 
 use crate::style::{cell_under, composite_over};
 
-/// Samples `gradient` at normalized point `(u, v)` inside its frame.
+/// Samples `gradient` at normalized point `(u, v)` inside its frame using a
+/// default environment.
 ///
 /// The paint's coordinates are the view's normalized `[0, 1]` unit space;
 /// the returned color is in the engine's working space.
 #[must_use]
 pub fn sample(gradient: &Gradient, u: f32, v: f32) -> WorkingColor {
-    let (t, stops, extend) = match gradient.paint() {
+    let paint = gradient.resolve(&Environment::new()).snapshot();
+    sample_paint(&paint, u, v)
+}
+
+/// Samples `paint` at normalized point `(u, v)` inside its frame.
+#[must_use]
+pub fn sample_paint(paint: &Paint, u: f32, v: f32) -> WorkingColor {
+    let (t, stops, extend) = match paint {
+        Paint::Solid(color) => return *color,
         Paint::Linear(linear) => {
             let (dx, dy) = (linear.end.x - linear.start.x, linear.end.y - linear.start.y);
             let t = {
@@ -72,9 +83,6 @@ pub fn sample(gradient: &Gradient, u: f32, v: f32) -> WorkingColor {
             };
             (t, &sweep.stops, sweep.extend)
         }
-        // Solid, mesh, image, shader and transformed paints never sit inside
-        // a `Gradient` leaf's non-mesh paint: mesh gradients are routed to
-        // `static_mesh_view` before reaching this backend.
         _ => return WorkingColor::TRANSPARENT,
     };
     let Some(t) = extend_t(t as f32, extend) else {
@@ -127,6 +135,9 @@ fn extend_t(t: f32, extend: Extend) -> Option<f32> {
 
 /// Interpolates the stops at `t` in `[0, 1]` in the working space.
 fn stop_color(stops: &[ColorStop], t: f32) -> WorkingColor {
+    if stops.is_empty() {
+        return WorkingColor::TRANSPARENT;
+    }
     match stops.binary_search_by(|stop| stop.offset.total_cmp(&t)) {
         Ok(index) => stops[index].color,
         Err(0) => stops[0].color,
@@ -139,15 +150,15 @@ fn stop_color(stops: &[ColorStop], t: f32) -> WorkingColor {
     }
 }
 
-/// Paints `gradient` into the `clip` region of the frame at signed `origin`
+/// Paints `paint` into the `clip` region of the frame at signed `origin`
 /// with cell `size`, compositing each half-cell sample over the color already
 /// underneath.
 ///
 /// `origin` may be negative (scrolled content); `clip` is the part that
 /// intersects the buffer. Sampling coordinates stay relative to the full
 /// frame so a partially visible gradient does not shift its colors.
-pub fn draw_gradient(
-    gradient: &Gradient,
+pub fn draw_paint(
+    paint: &Paint,
     origin: (i32, i32),
     size: (u16, u16),
     clip: CellRect,
@@ -155,8 +166,8 @@ pub fn draw_gradient(
     buf: &mut Buffer,
 ) {
     let (fx, fy) = origin;
-    let width = f32::from(size.0);
-    let height = f32::from(size.1);
+    let width = f32::from(size.0).max(1.0);
+    let height = f32::from(size.1).max(1.0);
     for row in clip.top()..clip.bottom() {
         let dy = i32::from(row) - fy;
         let top = (dy as f32 * 2.0 + 0.5) / (height * 2.0);
@@ -165,8 +176,8 @@ pub fn draw_gradient(
             let u = ((i32::from(col) - fx) as f32 + 0.5) / width;
             let under = cell_under(buf[(col, row)].bg, theme_bg);
             let style = Style::default()
-                .fg(composite_over(sample(gradient, u, top), under))
-                .bg(composite_over(sample(gradient, u, bottom), under));
+                .fg(composite_over(sample_paint(paint, u, top), under))
+                .bg(composite_over(sample_paint(paint, u, bottom), under));
             buf.set_stringn(col, row, "▀", 1, style);
         }
     }

@@ -3,11 +3,11 @@
 use nami::{Computed, Signal};
 use ratatui::style::{Color, Modifier, Style};
 use waterui_core::Environment;
-use waterui_graphics::color::{
-    AccentColor, AccentForegroundColor, BackgroundColor, BorderColor, ForegroundColor,
-    MutedForegroundColor, SelectionContainerColor, SelectionForegroundColor, SurfaceColor,
-    WorkingColor, working::to_srgb,
+use waterui_graphics::color::token::{
+    Accent, AccentForeground, Background, Border, Foreground, MutedForeground, SelectionContainer,
+    SelectionForeground, Surface,
 };
+use waterui_graphics::color::{WorkingColor, working::to_srgb};
 use waterui_text::font::FontWeight;
 
 /// Converts a resolved WaterUI color to a 24-bit terminal color.
@@ -96,15 +96,15 @@ impl Theme {
                 .map(|signal| tui_color(signal.snapshot()))
         }
         Self {
-            foreground: slot::<ForegroundColor>(env).unwrap_or(Color::White),
-            muted: slot::<MutedForegroundColor>(env).unwrap_or(Color::Gray),
-            accent: slot::<AccentColor>(env).unwrap_or(Color::Cyan),
-            accent_foreground: slot::<AccentForegroundColor>(env).unwrap_or(Color::Black),
-            background: slot::<BackgroundColor>(env).unwrap_or(Color::Reset),
-            surface: slot::<SurfaceColor>(env).unwrap_or(Color::DarkGray),
-            border: slot::<BorderColor>(env).unwrap_or(Color::Gray),
-            selection: slot::<SelectionContainerColor>(env).unwrap_or(Color::Blue),
-            selection_foreground: slot::<SelectionForegroundColor>(env).unwrap_or(Color::White),
+            foreground: slot::<Foreground>(env).unwrap_or(Color::White),
+            muted: slot::<MutedForeground>(env).unwrap_or(Color::Gray),
+            accent: slot::<Accent>(env).unwrap_or(Color::Cyan),
+            accent_foreground: slot::<AccentForeground>(env).unwrap_or(Color::Black),
+            background: slot::<Background>(env).unwrap_or(Color::Reset),
+            surface: slot::<Surface>(env).unwrap_or(Color::DarkGray),
+            border: slot::<Border>(env).unwrap_or(Color::Gray),
+            selection: slot::<SelectionContainer>(env).unwrap_or(Color::Blue),
+            selection_foreground: slot::<SelectionForeground>(env).unwrap_or(Color::White),
         }
     }
 
@@ -123,26 +123,28 @@ pub fn chunk_style(
     base: Style,
 ) -> Style {
     let mut style = base;
-    let font = text_style.font.resolve(env).snapshot();
-    if matches!(
-        font.weight,
-        FontWeight::SemiBold | FontWeight::Bold | FontWeight::UltraBold | FontWeight::Black
-    ) {
+    let font = text_style.get_font().resolve(env).snapshot();
+    if font.bold()
+        || matches!(
+            font.weight(),
+            FontWeight::SemiBold | FontWeight::Bold | FontWeight::UltraBold | FontWeight::Black
+        )
+    {
         style = style.add_modifier(Modifier::BOLD);
     }
-    if text_style.italic {
+    if text_style.get_italic() {
         style = style.add_modifier(Modifier::ITALIC);
     }
-    if text_style.underline {
+    if text_style.get_underline() {
         style = style.add_modifier(Modifier::UNDERLINED);
     }
-    if text_style.strikethrough {
+    if text_style.get_strikethrough() {
         style = style.add_modifier(Modifier::CROSSED_OUT);
     }
-    if let Some(foreground) = &text_style.foreground {
+    if let Some(foreground) = text_style.get_foreground() {
         style = style.fg(tui_color(foreground.resolve(env).snapshot()));
     }
-    if let Some(background) = &text_style.background {
+    if let Some(background) = text_style.get_background() {
         style = style.bg(tui_color(background.resolve(env).snapshot()));
     }
     style

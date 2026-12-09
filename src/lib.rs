@@ -35,7 +35,7 @@
 //! [`run`] is the batteries-included path: it installs the terminal theme,
 //! takes over the terminal, and runs the event loop. [`run_app`] is what the
 //! `water run --tui` launcher calls: it runs the closure that composes the
-//! application's [`waterui_internal::app::App`] after the executors are
+//! application's [`waterui_backend_core::app::App`] after the executors are
 //! installed, so environment setup may already spawn reactive work. For
 //! embedding into a larger terminal application, drive [`TuiRenderer`] and
 //! [`node::Node`] directly.
@@ -57,7 +57,7 @@ pub mod units;
 pub use app::{run, run_app};
 pub use gpu::ImageUnderlay;
 pub use node::{Node, PointerShape};
-pub use renderer::TuiRenderer;
+pub use renderer::{TuiBackend, TuiRenderer};
 pub use scroll::{OnScroll, ScrollMetrics, ScrollOp};
 pub use submit::OnSubmit;
 pub use theme::install_terminal_theme;

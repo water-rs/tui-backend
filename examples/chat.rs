@@ -32,13 +32,14 @@ use aither_mcp::protocol::JsonRpcError;
 use event_listener::Event;
 use futures_lite::AsyncReadExt;
 use nami::{Binding, Signal, SignalExt, binding};
+use waterui_controls::divider::Divider;
 use waterui_controls::{button, field};
 use waterui_core::env::with;
 use waterui_core::layout::Point;
 use waterui_core::{Str, View};
-use waterui_graphics::color::{Color, MutedForegroundColor, Srgb};
+use waterui_graphics::color::token::MutedForeground;
+use waterui_graphics::color::{Color, Srgb};
 use waterui_internal::view::ViewExt;
-use waterui_layout::divider::Divider;
 use waterui_layout::scroll::{ScrollController, scroll};
 use waterui_layout::stack::{hstack, vstack};
 use waterui_text::styled::{Style, StyledStr};
@@ -580,9 +581,9 @@ fn prefix_style(prefix: &str) -> Style {
         "you" => Style::new().foreground(color(0.42, 0.68, 1.0)),
         "devin" => Style::new().foreground(color(0.55, 0.85, 0.55)),
         "think" | "tool" | "plan" | "perm" | "term" => {
-            Style::new().foreground(Color::new(MutedForegroundColor))
+            Style::new().foreground(Color::new(MutedForeground))
         }
-        _ => Style::new().foreground(Color::new(MutedForegroundColor)),
+        _ => Style::new().foreground(Color::new(MutedForeground)),
     }
 }
 
@@ -841,7 +842,7 @@ fn app() -> impl View {
     let mut header_text = StyledStr::empty();
     header_text.push(
         "acp chat — Enter sends · Esc quits",
-        Style::new().foreground(Color::new(MutedForegroundColor)),
+        Style::new().foreground(Color::new(MutedForeground)),
     );
     let header = text(header_text);
     let prompt_field = {

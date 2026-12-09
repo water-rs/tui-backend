@@ -1,70 +1,73 @@
-//! Dispatches WaterUI views into the terminal [`Node`] tree.
+//! Realizes WaterUI views into the terminal [`Node`] tree through
+//! [`NativeBackend`].
 //!
-//! The renderer is a [`ViewDispatcher`] configured with handlers for every
-//! view type this backend realizes natively; anything else expands through
-//! `View::body` (stacks, padding, labels, composition views) until it reaches
-//! a registered leaf.
+//! Each native component and metadata wrapper routes statically through
+//! [`Realize`] to its [`NativeBackend`] method on [`TuiBackend`]; composite
+//! views expand through `View::body` until they reach a realized payload.
 
 use std::cell::{Cell, RefCell};
-use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use nami::{Computed, Signal};
-use waterui_backend_core::dispatcher::ViewDispatcher;
+use nami::{Computed, Signal, SignalExt};
+use waterui_accessibility::{
+    AccessibilityAdjustable, AccessibilityChildren, AccessibilityCustomActions,
+    AccessibilityGeometry, AccessibilityHidden, AccessibilityHint, AccessibilityIdentifier,
+    AccessibilityLabel, AccessibilityLiveRegion, AccessibilityRole, AccessibilityState,
+    AccessibilityStateSignal, AccessibilityValue,
+};
+use waterui_animation::animation::FrameRateVote;
+use waterui_backend_core::{
+    Child, ChildView, DynamicNode, NativeBackend, NativeBackendFamily, Realize, report_unprovided,
+};
+use waterui_controls::anchored_overlay::AnchoredOverlay;
+use waterui_controls::badge::BadgeConfig;
 use waterui_controls::button::ButtonConfig;
-use waterui_controls::slider::SliderConfig;
-use waterui_controls::stepper::StepperConfig;
-use waterui_controls::text_field::ResolvedTextFieldConfig;
-use waterui_controls::toggle::ToggleConfig;
-use waterui_core::accessibility::{
-    AccessibilityChildren, AccessibilityHidden, AccessibilityIdentifier, AccessibilityLabel,
-    AccessibilityRole, AccessibilityState, AccessibilityStateSignal, AccessibilityValue,
-};
-use waterui_core::event::{LifeCycle, LifeCycleHook, OnEvent};
-use waterui_core::gesture::GestureObserver;
+use waterui_controls::card::CardConfig;
+use waterui_controls::disclosure::DisclosureConfig;
+use waterui_controls::divider::Divider;
+use waterui_controls::progress::{ProgressConfig, ProgressStyle};
+use waterui_controls::secure::{DynamicRangeMetadata, Secure as SecureFlag};
+use waterui_controls::sheet::Sheet;
+use waterui_controls::tooltip::Tooltip;
+use waterui_core::backend::ErasedPayload;
 use waterui_core::layout::{HorizontalAlignment, LayoutPriority, StretchAxis};
-use waterui_core::views::{SharedAnyViews, ViewSnapshot, Views};
-use waterui_core::{AnyView, Dynamic, Environment, Metadata, Native, Retain, Str, View};
-use waterui_form::secure::SecureFieldConfig;
-use waterui_graphics::FilteredView;
-use waterui_graphics::Gradient;
+use waterui_core::metadata::MetadataKey;
+use waterui_core::views::SharedAnyViews;
+use waterui_core::{Dynamic, Environment, Metadata, NativeView, Retain, Str, View};
 use waterui_graphics::color::Color;
-use waterui_graphics::{GpuContentView, GpuRuntime, SceneView};
-use waterui_icon::SystemIcon;
-use waterui_internal::background::{Background, MaterialBackground};
-use waterui_internal::border::Border;
-use waterui_internal::component::focus::Focused;
-use waterui_internal::component::progress::{ProgressConfig, ProgressStyle};
-use waterui_internal::cursor::Cursor;
-use waterui_internal::drag_drop::{Draggable, DropDestination};
-use waterui_internal::filter::Opacity;
-use waterui_internal::interaction::Hittable;
-use waterui_internal::metadata::context_menu::{ContextMenu, ResolvedContextMenu};
-use waterui_internal::metadata::secure::{
-    HighDynamicRange, Secure as SecureFlag, StandardDynamicRange,
-};
-use waterui_internal::style::{Offset, Rotation, Scale, Shadow};
+use waterui_graphics::{GpuRuntime, Gradient};
+use waterui_interaction::cursor::Cursor;
+use waterui_interaction::drag_drop::{Draggable, DropDestination};
+use waterui_interaction::event::{LifeCycle, LifeCycleHook, OnEvent, TaskHook};
+use waterui_interaction::focus::Focused;
+use waterui_interaction::gesture::GestureObserver;
+use waterui_interaction::interaction::{Hittable, Selected};
+use waterui_interaction::key::OnKeyPress;
 use waterui_layout::container::{FixedContainer, LazyContainer};
-use waterui_layout::divider::Divider;
+use waterui_layout::pager::PagerConfig;
+use waterui_layout::report_size::ReportSize;
+use waterui_layout::resizable_split::ResizableSplitConfig;
 use waterui_layout::safe_area::IgnoreSafeArea;
-use waterui_layout::scroll::ScrollView;
+use waterui_layout::scroll::{ScrollTarget, ScrollView};
 use waterui_layout::spacer::Spacer;
-use waterui_layout::stack::Axis;
-use waterui_navigation::{
-    NavigationLinkHint, NavigationTransitionDestination, NavigationTransitionSource,
-    NavigationView, TabsLayout,
-};
-use waterui_shape::ClipShape;
+use waterui_layout::stack::{Axis, VStackLayout};
+use waterui_shape::background::{GlassBackground, MaterialBackground, MaterialGroup};
+use waterui_shape::border::Border;
+use waterui_shape::filter::Opacity;
+use waterui_shape::floating::Floating;
+use waterui_shape::style::{Offset, Rotation, Scale, Shadow};
+use waterui_shape::{ClipShape, Mask, ResolvedShape, ResolvedStrokedShape};
+use waterui_structural_transition::TransitionSpec;
+use waterui_text::TextConfig;
 use waterui_text::styled::StyledStr;
-use waterui_text::text::TextConfig;
 
 use crate::gpu::{GpuState, ImageUnderlay};
 use crate::node::{FieldState, Kind, LazyState, Node, ScrollState, SecureState, TabEntry};
 use crate::units::{PT_PER_COL, PT_PER_ROW};
 
-/// Lazy `GpuRuntime` initialization: `Untried` until the first `GpuSurface`
-/// is dispatched, then either `Ready` or `Unavailable` for the rest of the
+/// Lazy `GpuRuntime` initialization: `Untried` until the first GPU leaf is
+/// realized, then either `Ready` or `Unavailable` for the rest of the
 /// renderer's life.
 enum GpuInit {
     Untried,
@@ -72,7 +75,7 @@ enum GpuInit {
     Unavailable,
 }
 
-/// State carried by the dispatcher — reachable from every handler.
+/// Shared state carried by [`TuiBackend`] and [`TuiRenderer`].
 pub struct TuiState {
     /// Set by signal watchers; the event loop redraws when raised.
     pub dirty: Rc<Cell<bool>>,
@@ -80,14 +83,14 @@ pub struct TuiState {
     /// holds so indeterminate progress spinners move.
     pub tick: Cell<u64>,
     /// Number of live animation sources — `Loading` spinners contribute once
-    /// at dispatch; `GpuState` nodes enter and leave as their surface asks for
-    /// frames. The event loop runs an 80 ms frame timer while it is nonzero.
+    /// at realization; `GpuState` nodes enter and leave as their surface asks
+    /// for frames. The event loop runs an 80 ms frame timer while it is nonzero.
     pub animated: Rc<Cell<u32>>,
-    /// Wake target handed to `GpuSurface` redraw handles; installed by the
-    /// event loop before dispatch.
-    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Wake target handed to GPU/scene redraw handles; installed by the event
+    /// loop before dispatch.
+    waker: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     next_focus: Cell<u32>,
-    appear: Vec<(LifeCycleHook, Environment)>,
+    appear: RefCell<Vec<(LifeCycleHook, Environment)>>,
     focus_requests: Rc<RefCell<Vec<u32>>>,
     gpu: RefCell<GpuInit>,
 }
@@ -98,9 +101,9 @@ impl Default for TuiState {
             dirty: Rc::new(Cell::new(true)),
             tick: Cell::new(0),
             animated: Rc::new(Cell::new(0)),
-            waker: None,
+            waker: RefCell::new(None),
             next_focus: Cell::new(0),
-            appear: Vec::new(),
+            appear: RefCell::new(Vec::new()),
             focus_requests: Rc::new(RefCell::new(Vec::new())),
             gpu: RefCell::new(GpuInit::Untried),
         }
@@ -121,13 +124,17 @@ impl TuiState {
             .push(Box::new(signal.watch(move |_| dirty.set(true))));
     }
 
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.waker.borrow().clone()
+    }
+
     /// Drains pending `Appear` lifecycle hooks.
-    pub fn take_appear_hooks(&mut self) -> Vec<(LifeCycleHook, Environment)> {
-        core::mem::take(&mut self.appear)
+    pub fn take_appear_hooks(&self) -> Vec<(LifeCycleHook, Environment)> {
+        core::mem::take(&mut *self.appear.borrow_mut())
     }
 
     /// Drains focus ids queued by `.focused(true)` bindings.
-    pub fn take_focus_requests(&mut self) -> Vec<u32> {
+    pub fn take_focus_requests(&self) -> Vec<u32> {
         core::mem::take(&mut *self.focus_requests.borrow_mut())
     }
 
@@ -155,31 +162,1263 @@ impl TuiState {
     }
 }
 
-/// The handler context: a pointer back to the dispatcher so container
-/// handlers can dispatch their children recursively.
-#[derive(Clone, Copy)]
-pub struct TuiCtx {
-    ptr: *mut ViewDispatcher<TuiState, TuiCtx, Node>,
+/// The TUI [`NativeBackend`] handle, shared across dynamic and lazy subtrees.
+#[derive(Clone)]
+pub struct TuiBackend {
+    state: Rc<TuiState>,
 }
 
-impl TuiCtx {
-    /// Dispatches a child view to a node.
-    ///
-    /// Handlers are `Fn` (not `FnMut`) and the handler table never changes
-    /// during dispatch, so re-entering through this raw pointer only ever
-    /// produces disjoint `&mut` access to `TuiState` and shared access to the
-    /// handler table. The GTK backend uses the same pattern for its renderer.
-    fn dispatch(&self, view: impl View, env: &Environment) -> Node {
-        // SAFETY: see the type-level note. The dispatcher outlives every
-        // dispatch call chain and is not structurally mutated during it.
-        unsafe { (&mut *self.ptr).dispatch(view, env, *self) }
+impl TuiBackend {
+    fn unrealized(&self, payload: &str, env: &Environment) -> Node {
+        report_unprovided("waterui-tui", payload);
+        Node::empty(env)
+    }
+
+    fn passthrough<C: ChildView<Self>>(&mut self, child: C, env: &Environment) -> Node {
+        child.realize(self, env, ())
     }
 }
 
-/// The terminal renderer: dispatches a view tree once, then lets nodes update
-/// themselves through nami signals.
+impl NativeBackendFamily for TuiBackend {
+    type Output = Node;
+    type Ctx = ();
+    type Backend<'a> = Self;
+
+    fn reborrow(backend: &mut Self) -> Self {
+        backend.clone()
+    }
+}
+
+/// Offscreen renderer stub for `waterui_feature = "capture"`: a terminal cell
+/// grid has no RGBA pixel render target.
+#[cfg(waterui_feature = "capture")]
+pub struct TuiOffscreenRenderer;
+
+#[cfg(waterui_feature = "capture")]
+impl waterui_capture::ViewRenderer for TuiOffscreenRenderer {
+    fn render_to_rgba<V: View>(
+        &self,
+        _view: V,
+        _env: &Environment,
+        _request: waterui_capture::RenderRequest,
+    ) -> impl core::future::Future<
+        Output = Result<waterui_capture::RenderResult, waterui_capture::RenderError>,
+    > {
+        core::future::ready(Err(waterui_capture::RenderError::Host(
+            "waterui-tui renders to a terminal cell grid and has no RGBA offscreen capture"
+                .to_owned(),
+        )))
+    }
+}
+
+struct TuiDynamicNode {
+    backend: TuiBackend,
+    slot: Rc<RefCell<Node>>,
+    env: Environment,
+}
+
+impl<C: ChildView<TuiBackend>> DynamicNode<C> for TuiDynamicNode {
+    fn update(&self, update: nami::watcher::Context<C>) {
+        let mut backend = self.backend.clone();
+        *self.slot.borrow_mut() = update.into_value().realize(&mut backend, &self.env, ());
+        self.backend.state.dirty.set(true);
+    }
+}
+
+macro_rules! passthrough_metadata {
+    ($( $(#[cfg($cfg:meta)])* $method:ident: $ty:ty ),* $(,)?) => {
+        $(
+            $(#[cfg($cfg)])*
+            fn $method<C: ChildView<Self>>(
+                &mut self,
+                metadata: Metadata<$ty, C>,
+                env: &Environment,
+                (): (),
+            ) -> Node {
+                self.passthrough(metadata.content, env)
+            }
+        )*
+    };
+}
+
+macro_rules! passthrough_parent_metadata {
+    ($( $(#[cfg($cfg:meta)])* $method:ident<$slot:ident>: $ty:ty ),* $(,)?) => {
+        $(
+            $(#[cfg($cfg)])*
+            fn $method<$slot: ChildView<Self>, C: ChildView<Self>>(
+                &mut self,
+                metadata: Metadata<$ty, C>,
+                env: &Environment,
+                (): (),
+            ) -> Node {
+                self.passthrough(metadata.content, env)
+            }
+        )*
+    };
+}
+
+impl NativeBackend for TuiBackend {
+    type Output = Node;
+    type Ctx = ();
+    type Family = Self;
+    #[cfg(waterui_feature = "webview")]
+    type WebViewController = waterui_backend_core::webview::UnavailableWebViewController;
+    #[cfg(waterui_feature = "capture")]
+    type Offscreen = TuiOffscreenRenderer;
+
+    fn with_family<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        f(self)
+    }
+
+    #[cfg(waterui_feature = "webview")]
+    fn web_view_controller(&self) -> Self::WebViewController {
+        waterui_backend_core::webview::UnavailableWebViewController
+    }
+
+    #[cfg(waterui_feature = "capture")]
+    fn offscreen(&self, _env: &Environment) -> Self::Offscreen {
+        TuiOffscreenRenderer
+    }
+
+    // ---- Leaves ---------------------------------------------------------
+
+    fn empty(&mut self, (): (), env: &Environment, (): ()) -> Node {
+        Node::empty(env)
+    }
+
+    fn label(&mut self, native: Str, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let mut node = Node::new(
+            Kind::Text {
+                content: Computed::constant(StyledStr::plain(native)),
+                alignment: Computed::constant(HorizontalAlignment::Leading),
+                line_limit: Computed::constant(None),
+            },
+            env,
+        );
+        node.stretch = stretch;
+        node
+    }
+
+    fn text(&mut self, native: TextConfig, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let (content, alignment, line_limit, _selectable) = native.into_parts();
+        let mut node = Node::new(
+            Kind::Text {
+                content: content.clone(),
+                alignment: alignment.clone(),
+                line_limit: line_limit.clone(),
+            },
+            env,
+        );
+        node.stretch = stretch;
+        self.state.watch(&content, &mut node);
+        self.state.watch(&alignment, &mut node);
+        self.state.watch(&line_limit, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "highlight")]
+    fn code(&mut self, native: waterui_text::code::CodeConfig, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let content = native.highlighted(env);
+        let mut node = Node::new(
+            Kind::Text {
+                content: content.clone(),
+                alignment: Computed::constant(HorizontalAlignment::Leading),
+                line_limit: Computed::constant(None),
+            },
+            env,
+        );
+        node.stretch = stretch;
+        self.state.watch(&content, &mut node);
+        node
+    }
+
+    fn spacer(&mut self, native: Spacer, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let mut node = Node::new(
+            Kind::Spacer {
+                min_length: native.min_length(),
+            },
+            env,
+        );
+        node.stretch = stretch;
+        node.priority = Spacer::DEFAULT_LAYOUT_PRIORITY;
+        node
+    }
+
+    fn divider(&mut self, _native: Divider, env: &Environment, (): ()) -> Node {
+        // Stacks install their axis into the child environment; a divider
+        // inside an `HStack` draws vertically.
+        let vertical = matches!(env.get::<Axis>(), Some(Axis::Horizontal));
+        let mut node = Node::new(Kind::Divider { vertical }, env);
+        node.stretch = if vertical {
+            StretchAxis::Vertical
+        } else {
+            StretchAxis::Horizontal
+        };
+        node
+    }
+
+    fn color(&mut self, native: Color, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let signal = native.resolve(env);
+        let mut node = Node::new(Kind::Fill(signal.clone()), env);
+        node.stretch = stretch;
+        self.state.watch(&signal, &mut node);
+        node
+    }
+
+    fn shape(&mut self, native: ResolvedShape, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let fill = native.fill().clone();
+        let mut node = Node::new(Kind::Gradient(fill.clone()), env);
+        node.stretch = stretch;
+        self.state.watch(&fill, &mut node);
+        node
+    }
+
+    fn stroked_shape(&mut self, native: ResolvedStrokedShape, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let paint = native.paint().clone();
+        let mut node = Node::new(Kind::Gradient(paint.clone()), env);
+        node.stretch = stretch;
+        self.state.watch(&paint, &mut node);
+        node
+    }
+
+    fn gradient(&mut self, native: Gradient, env: &Environment, (): ()) -> Node {
+        let stretch = native.stretch_axis();
+        let paint = native.resolve(env);
+        let mut node = Node::new(Kind::Gradient(paint.clone()), env);
+        node.stretch = stretch;
+        self.state.watch(&paint, &mut node);
+        node
+    }
+
+    #[cfg(any(waterui_feature = "gpu", waterui_feature = "cpu"))]
+    fn shader_paint(
+        &mut self,
+        native: waterui_graphics::ShaderPaintView,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let mut node = Node::new(
+            Kind::Gpu(Box::new(GpuState::shader_paint(
+                native,
+                env,
+                self.state.waker(),
+                self.state.animated.clone(),
+            ))),
+            env,
+        );
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "canvas")]
+    fn canvas(
+        &mut self,
+        native: waterui_graphics::backend::CanvasView,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let mut node = Node::new(
+            Kind::Gpu(Box::new(GpuState::canvas(
+                native,
+                env,
+                self.state.waker(),
+                self.state.animated.clone(),
+            ))),
+            env,
+        );
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "gpu")]
+    fn gpu(
+        &mut self,
+        native: waterui_graphics::backend::GpuContentLeaf,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let mut node = Node::new(
+            Kind::Gpu(Box::new(GpuState::new(
+                native,
+                self.state.gpu(),
+                env,
+                self.state.waker(),
+                self.state.animated.clone(),
+            ))),
+            env,
+        );
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "gpu")]
+    fn external_frame(
+        &mut self,
+        _native: waterui_graphics::gpu::external::ExternalFrameView,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_graphics::ExternalFrameView", env)
+    }
+
+    #[cfg(waterui_feature = "video")]
+    fn video(
+        &mut self,
+        _native: waterui_backend_core::video::video::NativeVideoConfig,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_video::Video", env)
+    }
+
+    #[cfg(waterui_feature = "video")]
+    fn video_player(
+        &mut self,
+        _native: waterui_backend_core::video::video::NativeVideoPlayerConfig,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_video::VideoPlayer", env)
+    }
+
+    #[cfg(waterui_feature = "camera")]
+    fn camera_preview(
+        &mut self,
+        _native: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_media::camera::CameraPreview", env)
+    }
+
+    #[cfg(waterui_feature = "webview")]
+    fn web_view(
+        &mut self,
+        _native: waterui_backend_core::webview::WebViewOpen,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_webview::WebView", env)
+    }
+
+    #[cfg(waterui_feature = "map")]
+    fn map(
+        &mut self,
+        _native: waterui_backend_core::map::MapConfig,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized("waterui_map::Map", env)
+    }
+
+    // ---- Controls -------------------------------------------------------
+
+    #[cfg(waterui_feature = "avatar")]
+    fn avatar<C: ChildView<Self>>(
+        &mut self,
+        mut native: waterui_controls::avatar::AvatarConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        if let Some(fallback) = native.take_fallback() {
+            return fallback.realize(self, env, ());
+        }
+        let text = native
+            .monogram()
+            .cloned()
+            .unwrap_or_else(|| native.spoken().clone());
+        let styled = text.map(StyledStr::plain).computed();
+        let mut node = Node::new(
+            Kind::Text {
+                content: styled.clone(),
+                alignment: Computed::constant(HorizontalAlignment::Center),
+                line_limit: Computed::constant(std::num::NonZeroUsize::new(1)),
+            },
+            env,
+        );
+        self.state.watch(&styled, &mut node);
+        node
+    }
+
+    fn button<C: ChildView<Self>>(
+        &mut self,
+        native: ButtonConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (label, action, style, _size) = native.into_parts();
+        let mut node = Node::new(
+            Kind::Button {
+                action: RefCell::new(action),
+                style,
+            },
+            env,
+        );
+        node.children.push(label.build().realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "link")]
+    fn link<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::link::LinkConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (label, url) = native.into_parts();
+        let url_str = url.map(|u| u.as_str().to_owned()).computed();
+        let mut node = Node::new(
+            Kind::Link {
+                url: url_str.clone(),
+            },
+            env,
+        );
+        node.children.push(label.build().realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&url_str, &mut node);
+        node
+    }
+
+    fn badge<C: ChildView<Self>>(
+        &mut self,
+        native: BadgeConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.content.realize(self, env, ())
+    }
+
+    fn card<C: ChildView<Self>>(
+        &mut self,
+        native: CardConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let mut children = Vec::new();
+        if let Some(title) = native.title {
+            children.push(Realize::child(self, title, env, ()));
+        }
+        if let Some(subtitle) = native.subtitle {
+            children.push(Realize::child(self, subtitle, env, ()));
+        }
+        children.push(native.content.realize(self, env, ()));
+        if children.len() == 1 {
+            return children.pop().unwrap();
+        }
+        let mut node = Node::new(Kind::Container(Box::new(VStackLayout::default())), env);
+        node.children = children;
+        node
+    }
+
+    fn disclosure<C: ChildView<Self>>(
+        &mut self,
+        native: DisclosureConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (header, content, expanded) = native.into_parts();
+        let mut node = Node::new(
+            Kind::Disclosure {
+                expanded: expanded.clone(),
+            },
+            env,
+        );
+        node.children.push(header.build().realize(self, env, ()));
+        node.children.push(content.build().realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&expanded, &mut node);
+        node
+    }
+
+    fn progress<C: ChildView<Self>>(
+        &mut self,
+        native: ProgressConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (label, value_label, value, style, _four_color) = native.into_parts();
+        if matches!(style, ProgressStyle::Loading) {
+            self.state.animated.set(self.state.animated.get() + 1);
+        }
+        let mut node = Node::new(
+            Kind::Progress {
+                value: value.clone(),
+                style,
+                bar: Cell::new((0, 0)),
+            },
+            env,
+        );
+        node.children.push(label.realize(self, env, ()));
+        node.children.push(value_label.realize(self, env, ()));
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "toggle")]
+    fn toggle<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::toggle::ToggleConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let label = native.label().build();
+        let value = native.toggle().clone();
+        let style = native.style();
+        let mut node = Node::new(
+            Kind::Toggle {
+                value: value.clone(),
+                style,
+            },
+            env,
+        );
+        node.children.push(label.realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "slider")]
+    fn slider<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::slider::SliderConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (label, min_value_label, max_value_label, range, value, _size, _formatter, step) =
+            native.into_parts();
+        let mut node = Node::new(
+            Kind::Slider {
+                value: value.clone(),
+                range: range.clone(),
+                step: step.clone(),
+                track: Cell::new((0, 0)),
+            },
+            env,
+        );
+        node.children.push(label.build().realize(self, env, ()));
+        node.children.push(min_value_label.realize(self, env, ()));
+        node.children.push(max_value_label.realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        self.state.watch(&range, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "stepper")]
+    fn stepper<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::stepper::StepperConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let label = native.label().build();
+        let value = native.value().clone();
+        let step = native.step().clone();
+        let range = native.range().clone();
+        let formatter = native.value_formatter().cloned();
+        let mut node = Node::new(
+            Kind::Stepper {
+                value: value.clone(),
+                step: step.clone(),
+                range: range.clone(),
+                formatter: formatter.clone(),
+            },
+            env,
+        );
+        node.children.push(label.realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        self.state.watch(&step, &mut node);
+        self.state.watch(&range, &mut node);
+        if let Some(formatter) = &formatter {
+            self.state.watch(formatter, &mut node);
+        }
+        node
+    }
+
+    #[cfg(waterui_feature = "text-field")]
+    fn text_field<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::text_field::TextFieldConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let label = native.label().accessibility_label();
+        let value = native.value().clone();
+        let prompt = native.prompt().content();
+        let on_submit = native.on_submit().cloned();
+        let cursor = value.snapshot().to_plain().chars().count();
+        let mut node = Node::new(
+            Kind::Field(FieldState {
+                label: label.clone(),
+                value: value.clone(),
+                prompt: prompt.clone(),
+                cursor: Cell::new(cursor),
+                on_submit,
+            }),
+            env,
+        );
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        self.state.watch(&prompt, &mut node);
+        self.state.watch(&label, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "secure-field")]
+    fn secure_field<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::secure::SecureFieldConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let label = native.label().accessibility_label();
+        let value = native.value().clone();
+        let on_submit = native.on_submit().cloned();
+        let cursor = value.snapshot().expose().chars().count();
+        let mut node = Node::new(
+            Kind::Secure(SecureState {
+                label: label.clone(),
+                value: value.clone(),
+                cursor: Cell::new(cursor),
+                on_submit,
+            }),
+            env,
+        );
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&value, &mut node);
+        self.state.watch(&label, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "picker")]
+    fn picker<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::picker::PickerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label().build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "color-picker")]
+    fn color_picker<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::picker::color::ColorPickerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label().build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "date-picker")]
+    fn date_picker<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::picker::date::DatePickerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label().build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "multi-date-picker")]
+    fn multi_date_picker<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::picker::multi_date::MultiDatePickerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label().build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "calendar")]
+    fn calendar<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::form::calendar::CalendarConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label().build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "menu")]
+    fn menu<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::menu::ResolvedMenu<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        native.label.build().realize(self, env, ())
+    }
+
+    // ---- Containers -----------------------------------------------------
+
+    fn scroll<C: ChildView<Self>>(
+        &mut self,
+        native: ScrollView<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (axis, content, controller, offset) = native.into_inner().into_parts();
+        let requested = Rc::new(Cell::new(None));
+        let guard = controller.map(|controller| {
+            let generation = controller.generation();
+            // `ScrollRequest::animation` is an engine hint a cell grid cannot
+            // honor; the target alone is applied as a jump, the same way user
+            // wheel scrolls land instantly.
+            let request = controller.request();
+            let slot = requested.clone();
+            let dirty = self.state.dirty.clone();
+            generation.watch(move |_| {
+                if let ScrollTarget::Point(point) = request.snapshot().target() {
+                    slot.set(Some((
+                        (point.x / PT_PER_COL).round() as i32,
+                        (point.y / PT_PER_ROW).round() as i32,
+                    )));
+                    dirty.set(true);
+                }
+            })
+        });
+        let mut node = Node::new(
+            Kind::Scroll(ScrollState {
+                axis,
+                offset: Cell::new((0, 0)),
+                extent: Cell::new((0, 0)),
+                requested,
+                binding: offset,
+                drawn: Cell::new(None),
+            }),
+            env,
+        );
+        node.children.push(content.realize(self, env, ()));
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        if let Some(guard) = guard {
+            node.guards.push(Box::new(guard));
+        }
+        node
+    }
+
+    fn pager<C: ChildView<Self>>(
+        &mut self,
+        native: PagerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let (selection, pages, _show_indicator) = native.into_parts();
+        let snapshot = pages.snapshot();
+        let selected_id = selection.snapshot();
+        if let Some(page) = snapshot
+            .range()
+            .find(|&index| snapshot.get_id(index) == Some(selected_id))
+            .and_then(|index| snapshot.get_view(index))
+            .or_else(|| snapshot.range().next().and_then(|i| snapshot.get_view(i)))
+        {
+            page.realize(self, env, ())
+        } else {
+            Node::empty(env)
+        }
+    }
+
+    fn resizable_split<C: ChildView<Self>>(
+        &mut self,
+        native: ResizableSplitConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (_axis, _divider, _policy, panes) = native.into_parts();
+        let mut node = Node::new(Kind::Container(Box::new(VStackLayout::default())), env);
+        node.children = panes
+            .into_iter()
+            .map(|pane| pane.content.realize(self, env, ()))
+            .collect();
+        node.stretch = stretch;
+        node
+    }
+
+    fn fixed_container<C: ChildView<Self>>(
+        &mut self,
+        native: FixedContainer<Vec<C>>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (layout, contents) = native.into_inner();
+        let mut node = Node::new(Kind::Container(layout), env);
+        // Z-order: every child but the topmost renders behind later siblings.
+        // Marking them `ImageUnderlay` lets image nodes become real kitty
+        // placements below the text layer — that is what `background(image)`
+        // produces.
+        let last = contents.len().saturating_sub(1);
+        node.children = contents
+            .into_iter()
+            .enumerate()
+            .map(|(i, view)| {
+                if i < last {
+                    let mut underlay = env.clone();
+                    underlay.insert(ImageUnderlay);
+                    view.realize(self, &underlay, ())
+                } else {
+                    view.realize(self, env, ())
+                }
+            })
+            .collect();
+        node.stretch = stretch;
+        node
+    }
+
+    fn lazy_container<C: ChildView<Self>>(
+        &mut self,
+        native: LazyContainer<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (layout, contents) = native.into_inner();
+        let into_child: fn(C) -> Child<Self> = C::into_child;
+        let contents = SharedAnyViews::from(contents.map_views(into_child));
+        let children = Rc::new(RefCell::new(materialize(&contents, self, env)));
+
+        // Rebuild materialized children in place when the collection changes.
+        // Node state under the replaced range is discarded — the same
+        // trade-off `Dynamic` makes.
+        let children_slot = children.clone();
+        let contents_slot = contents.clone();
+        let env_slot = env.clone();
+        let dirty = self.state.dirty.clone();
+        let backend_slot = self.clone();
+        let guard = contents.watch(.., move |_ctx, _change| {
+            let mut backend = backend_slot.clone();
+            *children_slot.borrow_mut() = materialize(&contents_slot, &mut backend, &env_slot);
+            dirty.set(true);
+        });
+
+        let mut node = Node::new(
+            Kind::Lazy(LazyState {
+                layout,
+                contents,
+                children,
+            }),
+            env,
+        );
+        node.stretch = stretch;
+        node.guards.push(Box::new(guard));
+        node
+    }
+
+    fn dynamic<C: ChildView<Self>>(
+        &mut self,
+        native: Dynamic<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let slot = Rc::new(RefCell::new(Node::empty(env)));
+        TuiDynamicNode {
+            backend: self.clone(),
+            slot: slot.clone(),
+            env: env.clone(),
+        }
+        .connect(native);
+        let mut node = Node::new(Kind::Dynamic(slot), env);
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "effects")]
+    fn filtered<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_graphics::backend::FilteredView<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        // A terminal has no filter engine; the effect drops while the content
+        // and its reactive subscriptions survive.
+        let mut node = native.content.realize(self, env, ());
+        node.retained.push(Retain::new(native.guards));
+        node
+    }
+
+    #[cfg(waterui_feature = "list")]
+    fn list<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::list::ListConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let snapshot = native.contents().snapshot();
+        let mut node = Node::new(Kind::Container(Box::new(VStackLayout::default())), env);
+        node.children = snapshot
+            .range()
+            .filter_map(|index| snapshot.get_view(index))
+            .map(|child| child.realize(self, env, ()))
+            .collect();
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "list")]
+    fn list_row<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::list::ListRowConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let (label, ..) = native.into_parts();
+        label.build().realize(self, env, ())
+    }
+
+    #[cfg(waterui_feature = "table")]
+    fn table<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_controls::table::TableConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let snapshot = native.rows().snapshot();
+        let mut node = Node::new(Kind::Container(Box::new(VStackLayout::default())), env);
+        node.children = snapshot
+            .range()
+            .filter_map(|index| snapshot.get_view(index))
+            .flat_map(waterui_controls::table::TableRow::into_cells)
+            .map(|cell| cell.realize(self, env, ()))
+            .collect();
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "navigation")]
+    fn navigation_view<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::navigation::ResolvedNavigationView<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (content, nav) = native.split_content();
+        let bar = nav.into_bar();
+        let hidden = bar.hidden.clone();
+        let mut node = Node::new(
+            Kind::NavBar {
+                hidden: hidden.clone(),
+            },
+            env,
+        );
+        let title_node = match bar.title {
+            Some(title) => Realize::child(self, title, env, ()),
+            None => Node::empty(env),
+        };
+        node.children.push(title_node);
+        node.children.push(content.realize(self, env, ()));
+        node.stretch = stretch;
+        self.state.watch(&hidden, &mut node);
+        node
+    }
+
+    #[cfg(waterui_feature = "navigation")]
+    fn navigation_stack<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::navigation::NavigationStackLayout<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let root = native.resolve(env);
+        self.navigation_view(root, env, ())
+    }
+
+    #[cfg(waterui_feature = "navigation")]
+    fn navigation_split<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::navigation::split::NavigationSplitLayout<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (primary, placeholder, primary_sel, content, secondary_sel, detail, ..) =
+            native.into_parts();
+        let mut node = Node::new(Kind::Container(Box::new(VStackLayout::default())), env);
+        node.children.push(primary.build().realize(self, env, ()));
+        if let Some(selected) = primary_sel.snapshot() {
+            if let Some(content) = &content {
+                node.children
+                    .push(self.navigation_view(content.build(selected), env, ()));
+            }
+            if secondary_sel.is_none() {
+                node.children
+                    .push(self.navigation_view(detail.build(selected), env, ()));
+            }
+        } else {
+            node.children
+                .push(placeholder.build().realize(self, env, ()));
+        }
+        if let Some(selected) = secondary_sel.as_ref().and_then(Signal::snapshot) {
+            node.children
+                .push(self.navigation_view(detail.build(selected), env, ()));
+        }
+        node.stretch = stretch;
+        node
+    }
+
+    #[cfg(waterui_feature = "navigation")]
+    fn tabs<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_backend_core::navigation::tab::TabsLayout<C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let stretch = native.stretch_axis();
+        let (selection, tabs, _style, _minimize, _accessory) = native.into_parts();
+        let snapshot = tabs.snapshot();
+        let mut entries = Vec::with_capacity(snapshot.len());
+        let mut labels = Vec::with_capacity(snapshot.len());
+        let mut contents = Vec::with_capacity(snapshot.len());
+        for index in snapshot.range() {
+            let (Some(id), Some(tab)) = (snapshot.get_id(index), snapshot.get_view(index)) else {
+                continue;
+            };
+            entries.push(TabEntry {
+                id,
+                enabled: tab.enabled().clone(),
+                badge: tab.badge().cloned(),
+            });
+            labels.push(tab.label().build().realize(self, env, ()));
+            contents.push(tab.content().build().realize(self, env, ()));
+        }
+        let mut node = Node::new(
+            Kind::Tabs {
+                selection: selection.clone(),
+                tabs: entries,
+            },
+            env,
+        );
+        node.children = labels.into_iter().chain(contents).collect();
+        node.focus = Some(self.state.next_focus());
+        node.stretch = stretch;
+        self.state.watch(&selection, &mut node);
+        node
+    }
+
+    // ---- Metadata -------------------------------------------------------
+
+    fn environment<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<Environment, C>,
+        _env: &Environment,
+        (): (),
+    ) -> Node {
+        metadata.content.realize(self, &metadata.value, ())
+    }
+
+    fn layout_priority<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<LayoutPriority, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let mut node = metadata.content.realize(self, env, ());
+        node.priority = metadata.value.get();
+        node
+    }
+
+    fn retain<C: ChildView<Self>>(
+        &mut self,
+        mut metadata: Metadata<Retain, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let mut node = metadata.content.realize(self, env, ());
+        metadata.value.resolve(&node.env);
+        node.retained.push(metadata.value);
+        node
+    }
+
+    fn lifecycle_hook<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<LifeCycleHook, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        // `Appear` runs after the first drawn frame; `Disappear` hooks are
+        // retained on the node and would need a drop-env to run — the TUI
+        // backend keeps them alive but never fires them.
+        if metadata.value.lifecycle() == LifeCycle::Appear {
+            self.state
+                .appear
+                .borrow_mut()
+                .push((metadata.value, env.clone()));
+        }
+        metadata.content.realize(self, env, ())
+    }
+
+    // `.focused(binding)` — two-way focus: the event loop writes the binding
+    // when the subtree gains/loses focus (`sync_focused`), and a `true` write
+    // queues a request to move focus to its first focusable descendant.
+    fn focused<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<Focused, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let mut node = metadata.content.realize(self, env, ());
+        let binding = metadata.value.0;
+        let mut ids = Vec::new();
+        node.collect_focus(&mut ids);
+        if let Some(&id) = ids.first() {
+            let queue = self.state.focus_requests.clone();
+            let dirty = self.state.dirty.clone();
+            node.guards.push(Box::new(binding.watch(move |ctx| {
+                if *ctx.value() {
+                    queue.borrow_mut().push(id);
+                    dirty.set(true);
+                }
+            })));
+        }
+        node.focus_signal = Some(binding);
+        node
+    }
+
+    // `.offset(x, y)` — a visual translation; applied in `set_frame`.
+    fn offset<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<Offset, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        let node = metadata.content.realize(self, env, ());
+        node.offset
+            .set((metadata.value.x().snapshot(), metadata.value.y().snapshot()));
+        node
+    }
+
+    // Accessibility metadata is recorded semantics: a terminal has no screen
+    // reader, so it passes straight through to the content. The remaining
+    // metadata keys are visual or platform semantics with no terminal
+    // realization — a cell grid has no shadows, rotations, drag sessions,
+    // context menus, or HDR — so they pass through to their wrapped content.
+    passthrough_metadata!(
+        report_size: ReportSize,
+        frame_rate: FrameRateVote,
+        task_hook: TaskHook,
+        on_event: OnEvent,
+        on_key_press: OnKeyPress,
+        gesture_observer: GestureObserver,
+        selected: Selected,
+        accessibility_adjustable: AccessibilityAdjustable,
+        accessibility_children: AccessibilityChildren,
+        accessibility_custom_actions: AccessibilityCustomActions,
+        accessibility_geometry: AccessibilityGeometry,
+        accessibility_hidden: AccessibilityHidden,
+        accessibility_hint: AccessibilityHint,
+        accessibility_identifier: AccessibilityIdentifier,
+        accessibility_label: AccessibilityLabel,
+        accessibility_live_region: AccessibilityLiveRegion,
+        accessibility_role: AccessibilityRole,
+        accessibility_state: AccessibilityState,
+        accessibility_state_signal: AccessibilityStateSignal,
+        accessibility_value: AccessibilityValue,
+        transition: TransitionSpec,
+        opacity: Opacity,
+        scale: Scale,
+        rotation: Rotation,
+        shadow: Shadow,
+        border: Border,
+        clip_shape: ClipShape,
+        material_background: MaterialBackground,
+        glass_background: GlassBackground,
+        material_group: MaterialGroup,
+        floating: Floating,
+        ignore_safe_area: IgnoreSafeArea,
+        cursor: Cursor,
+        tooltip: Tooltip,
+        draggable: Draggable,
+        drop_destination: DropDestination,
+        hittable: Hittable,
+        secure: SecureFlag,
+        dynamic_range: DynamicRangeMetadata,
+        #[cfg(waterui_feature = "dialog")]
+        dialog: waterui_controls::dialog::Dialog,
+        #[cfg(waterui_feature = "navigation")]
+        navigation_link_hint: waterui_backend_core::navigation::NavigationLinkHint,
+        #[cfg(waterui_feature = "navigation")]
+        navigation_transition_source: waterui_backend_core::navigation::NavigationTransitionSource,
+        #[cfg(waterui_feature = "navigation")]
+        navigation_transition_destination: waterui_backend_core::navigation::NavigationTransitionDestination,
+    );
+
+    passthrough_parent_metadata!(
+        mask<S>: Mask<S>,
+        anchored_overlay<S>: AnchoredOverlay<S>,
+        sheet<S>: Sheet<S>,
+        #[cfg(waterui_feature = "menu")]
+        resolved_context_menu<S>: waterui_controls::context_menu::ResolvedContextMenu<S>,
+        #[cfg(waterui_feature = "snackbar")]
+        snackbar_host<S>: waterui_controls::snackbar::SnackbarHostConfig<S>,
+    );
+
+    fn provided<T: NativeView + 'static>(&mut self, _native: T, env: &Environment, (): ()) -> Node {
+        self.unrealized(core::any::type_name::<T>(), env)
+    }
+
+    fn provided_dyn(&mut self, native: ErasedPayload<'_>, env: &Environment, (): ()) -> Node {
+        self.unrealized(native.type_name(), env)
+    }
+
+    fn provided_metadata<K: MetadataKey, C: ChildView<Self>>(
+        &mut self,
+        _metadata: Metadata<K, C>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized(core::any::type_name::<K>(), env)
+    }
+
+    fn provided_metadata_dyn(
+        &mut self,
+        metadata: ErasedPayload<'_>,
+        env: &Environment,
+        (): (),
+    ) -> Node {
+        self.unrealized(metadata.type_name(), env)
+    }
+}
+
+/// The terminal renderer: realizes a view tree once through [`Realize`], then
+/// lets nodes update themselves through nami signals.
 pub struct TuiRenderer {
-    dispatcher: Box<ViewDispatcher<TuiState, TuiCtx, Node>>,
+    backend: TuiBackend,
 }
 
 impl Default for TuiRenderer {
@@ -189,655 +1428,77 @@ impl Default for TuiRenderer {
 }
 
 impl TuiRenderer {
-    /// Creates a renderer with every supported view handler registered.
+    /// Creates a renderer backed by [`TuiBackend`].
     #[must_use]
     pub fn new() -> Self {
-        let mut renderer = Self {
-            dispatcher: Box::new(ViewDispatcher::with_state(TuiState::default())),
-        };
-        renderer.register_handlers();
-        renderer
-    }
-
-    fn ctx(&self) -> TuiCtx {
-        TuiCtx {
-            ptr: (&*self.dispatcher as *const ViewDispatcher<TuiState, TuiCtx, Node>).cast_mut(),
+        Self {
+            backend: TuiBackend {
+                state: Rc::new(TuiState::default()),
+            },
         }
     }
 
     /// The dirty flag raised by watchers.
     #[must_use]
     pub fn dirty(&self) -> Rc<Cell<bool>> {
-        self.dispatcher.state().dirty.clone()
+        self.backend.state.dirty.clone()
     }
 
     /// Drains `Appear` lifecycle hooks collected during the last dispatch.
     pub fn take_appear_hooks(&mut self) -> Vec<(LifeCycleHook, Environment)> {
-        self.dispatcher.state_mut().take_appear_hooks()
+        self.backend.state.take_appear_hooks()
     }
 
-    /// Whether this host can rasterize `GpuSurface` content (images, mesh
-    /// gradients, shader surfaces). `false` means those nodes draw a
-    /// placeholder.
+    /// Whether this host can rasterize GPU content (images, mesh gradients,
+    /// shader surfaces). `false` means those nodes draw a placeholder.
     pub fn gpu_available(&self) -> bool {
-        self.dispatcher.state().gpu().is_some()
+        self.backend.state.gpu().is_some()
     }
 
-    /// Dispatches a view into the root node.
+    /// Realizes a view into the root node through [`Realize`].
     pub fn dispatch<V: View>(&mut self, view: V, env: &Environment) -> Node {
-        self.dispatcher.dispatch(view, env, self.ctx())
+        Realize::child(&mut self.backend, view, env, ())
     }
 
     /// Drains focus ids queued by `.focused(true)` bindings.
     pub fn take_focus_requests(&mut self) -> Vec<u32> {
-        self.dispatcher.state_mut().take_focus_requests()
+        self.backend.state.take_focus_requests()
     }
 
     /// Whether animated nodes (loading spinners, animating GPU surfaces)
     /// exist.
     pub fn animated(&self) -> bool {
-        self.dispatcher.state().animated.get() > 0
+        self.backend.state.animated.get() > 0
     }
 
-    /// Installs the wake target `GpuSurface` redraw handles call when they
+    /// Installs the wake target GPU/scene redraw handles call when they
     /// request a frame between event-loop iterations. Must be set before
     /// [`Self::dispatch`].
     pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
-        self.dispatcher.state_mut().waker = Some(waker);
+        *self.backend.state.waker.borrow_mut() = Some(waker);
     }
 
     /// The current animation frame counter.
     pub fn tick(&self) -> u64 {
-        self.dispatcher.state().tick.get()
+        self.backend.state.tick.get()
     }
 
     /// Advances the animation frame counter.
     pub fn bump_tick(&self) {
-        let tick = &self.dispatcher.state().tick;
+        let tick = &self.backend.state.tick;
         tick.set(tick.get() + 1);
-    }
-
-    fn register_handlers(&mut self) {
-        let d = self.dispatcher.as_mut();
-
-        // ---- Leaves -----------------------------------------------------
-
-        d.register::<Native<()>>(|_state, _ctx, _view, env| Node::empty(env));
-
-        d.register::<Native<Str>>(|_state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let mut node = Node::new(
-                Kind::Text {
-                    content: Computed::constant(StyledStr::plain(view.into_inner())),
-                    alignment: Computed::constant(HorizontalAlignment::Leading),
-                    line_limit: None,
-                },
-                env,
-            );
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<TextConfig>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let mut node = Node::new(
-                Kind::Text {
-                    content: config.content.clone(),
-                    alignment: config.paragraph_alignment.clone(),
-                    line_limit: config.line_limit.map(NonZeroUsize::get),
-                },
-                env,
-            );
-            node.stretch = stretch;
-            state.watch(&config.content, &mut node);
-            state.watch(&config.paragraph_alignment, &mut node);
-            node
-        });
-
-        d.register::<Native<Spacer>>(|_state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let mut node = Node::new(
-                Kind::Spacer {
-                    min_length: view.into_inner().min_length(),
-                },
-                env,
-            );
-            node.stretch = stretch;
-            node.priority = Spacer::DEFAULT_LAYOUT_PRIORITY;
-            node
-        });
-
-        d.register::<Divider>(|_state, _ctx, _view, env| {
-            // Stacks install their axis into the child environment; a divider
-            // inside an `HStack` draws vertically.
-            let vertical = matches!(env.get::<Axis>(), Some(Axis::Horizontal));
-            let mut node = Node::new(Kind::Divider { vertical }, env);
-            node.stretch = if vertical {
-                StretchAxis::Vertical
-            } else {
-                StretchAxis::Horizontal
-            };
-            node
-        });
-
-        d.register::<Native<Color>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let signal = view.into_inner().resolve(env);
-            let mut node = Node::new(Kind::Fill(signal.clone()), env);
-            node.stretch = stretch;
-            state.watch(&signal, &mut node);
-            node
-        });
-
-        d.register::<Native<Gradient>>(|_state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let mut node = Node::new(Kind::Gradient(view.into_inner()), env);
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<SceneView>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let mut node = Node::new(
-                Kind::Gpu(Box::new(GpuState::scene(
-                    view.into_inner(),
-                    env,
-                    state.waker.clone(),
-                    state.animated.clone(),
-                ))),
-                env,
-            );
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<FilteredView>>(|_state, ctx, view, env| {
-            // A terminal has no filter engine; the effect drops while the
-            // content and its reactive subscriptions survive.
-            let filtered = view.into_inner();
-            let mut node = ctx.dispatch(filtered.content, env);
-            node.retained
-                .push(waterui_core::Retain::new(filtered.guards));
-            node
-        });
-
-        d.register::<Native<GpuContentView>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let mut node = Node::new(
-                Kind::Gpu(Box::new(GpuState::new(
-                    view.into_inner(),
-                    state.gpu(),
-                    env,
-                    state.waker.clone(),
-                    state.animated.clone(),
-                ))),
-                env,
-            );
-            node.stretch = stretch;
-            node
-        });
-
-        // There is no OS icon catalog on a terminal; rather than rendering
-        // nothing, the icon surfaces as a bracketed name so the asymmetry is
-        // visible to the author.
-        d.register::<Native<SystemIcon>>(|_state, _ctx, view, env| {
-            let icon = view.into_inner();
-            let mut node = Node::new(
-                Kind::Text {
-                    content: Computed::constant(StyledStr::plain(format!("[{}]", icon.name))),
-                    alignment: Computed::constant(HorizontalAlignment::Leading),
-                    line_limit: Some(1),
-                },
-                env,
-            );
-            node.stretch = StretchAxis::None;
-            node
-        });
-
-        // ---- Controls ---------------------------------------------------
-
-        d.register::<Native<ButtonConfig>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let mut node = Node::new(
-                Kind::Button {
-                    action: RefCell::new(config.action),
-                    style: config.style,
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(config.label, env));
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<ToggleConfig>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let mut node = Node::new(
-                Kind::Toggle {
-                    value: config.toggle.clone(),
-                    style: config.style,
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(config.label, env));
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&config.toggle, &mut node);
-            node
-        });
-
-        d.register::<Native<ResolvedTextFieldConfig>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let label = config.label.accessibility_label();
-            let cursor = config.value.snapshot().to_plain().chars().count();
-            let mut node = Node::new(
-                Kind::Field(FieldState {
-                    label: label.clone(),
-                    value: config.value.clone(),
-                    prompt: config.prompt.content.clone(),
-                    cursor: Cell::new(cursor),
-                }),
-                env,
-            );
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&config.value, &mut node);
-            state.watch(&config.prompt.content, &mut node);
-            state.watch(&label, &mut node);
-            node
-        });
-
-        d.register::<Native<SecureFieldConfig>>(|state, _ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let label = config.label.accessibility_label();
-            let cursor = config.value.snapshot().expose().chars().count();
-            let mut node = Node::new(
-                Kind::Secure(SecureState {
-                    label: label.clone(),
-                    value: config.value.clone(),
-                    cursor: Cell::new(cursor),
-                }),
-                env,
-            );
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&config.value, &mut node);
-            state.watch(&label, &mut node);
-            node
-        });
-
-        d.register::<Native<SliderConfig>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let mut node = Node::new(
-                Kind::Slider {
-                    value: config.value.clone(),
-                    range: config.range.clone(),
-                    track: Cell::new((0, 0)),
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(config.label, env));
-            node.children
-                .push(ctx.dispatch(config.min_value_label, env));
-            node.children
-                .push(ctx.dispatch(config.max_value_label, env));
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&config.value, &mut node);
-            node
-        });
-
-        d.register::<Native<StepperConfig>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            let mut node = Node::new(
-                Kind::Stepper {
-                    value: config.value.clone(),
-                    step: config.step.clone(),
-                    range: config.range.clone(),
-                    formatter: config.value_formatter.clone(),
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(config.label, env));
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&config.value, &mut node);
-            state.watch(&config.step, &mut node);
-            if let Some(formatter) = &config.value_formatter {
-                state.watch(formatter, &mut node);
-            }
-            node
-        });
-
-        d.register::<Native<ProgressConfig>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let config = view.into_inner();
-            if matches!(config.style, ProgressStyle::Loading) {
-                state.animated.set(state.animated.get() + 1);
-            }
-            let mut node = Node::new(
-                Kind::Progress {
-                    value: config.value.clone(),
-                    style: config.style,
-                    bar: Cell::new((0, 0)),
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(config.label, env));
-            node.children.push(ctx.dispatch(config.value_label, env));
-            node.stretch = stretch;
-            state.watch(&config.value, &mut node);
-            node
-        });
-
-        // ---- Containers ---------------------------------------------------
-
-        d.register::<Native<ScrollView>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let waterui_layout::scroll::ScrollViewParts {
-                axis,
-                content,
-                controller,
-                offset,
-                ..
-            } = view.into_inner().into_inner();
-            let requested = Rc::new(Cell::new(None));
-            if let Some(controller) = controller {
-                let generation = controller.generation();
-                // `ScrollRequest::animation` is an engine hint a cell grid
-                // cannot honor; the target alone is applied as a jump, the
-                // same way user wheel scrolls land instantly.
-                let request = controller.request();
-                let slot = requested.clone();
-                let dirty = state.dirty.clone();
-                let guard = generation.watch(move |_| {
-                    let point = request.snapshot().target;
-                    slot.set(Some((
-                        (point.x / PT_PER_COL).round() as i32,
-                        (point.y / PT_PER_ROW).round() as i32,
-                    )));
-                    dirty.set(true);
-                });
-                // The guard is attached to the node below.
-                let mut node = Node::new(
-                    Kind::Scroll(ScrollState {
-                        axis,
-                        offset: Cell::new((0, 0)),
-                        extent: Cell::new((0, 0)),
-                        requested,
-                        binding: offset.clone(),
-                        drawn: Cell::new(None),
-                    }),
-                    env,
-                );
-                node.children.push(ctx.dispatch(content, env));
-                node.focus = Some(state.next_focus());
-                node.stretch = stretch;
-                node.guards.push(Box::new(guard));
-                return node;
-            }
-            let mut node = Node::new(
-                Kind::Scroll(ScrollState {
-                    axis,
-                    offset: Cell::new((0, 0)),
-                    extent: Cell::new((0, 0)),
-                    requested,
-                    binding: offset,
-                    drawn: Cell::new(None),
-                }),
-                env,
-            );
-            node.children.push(ctx.dispatch(content, env));
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<TabsLayout>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let layout = view.into_inner();
-            let mut entries = Vec::with_capacity(layout.tabs.len());
-            let mut labels = Vec::with_capacity(layout.tabs.len());
-            let mut contents = Vec::with_capacity(layout.tabs.len());
-            for tab in layout.tabs {
-                entries.push(TabEntry {
-                    id: tab.id,
-                    enabled: tab.enabled.clone(),
-                    badge: tab.badge.clone(),
-                });
-                labels.push(ctx.dispatch(tab.label, env));
-                contents.push(ctx.dispatch(tab.content.build(), env));
-            }
-            let mut node = Node::new(
-                Kind::Tabs {
-                    selection: layout.selection.clone(),
-                    tabs: entries,
-                },
-                env,
-            );
-            node.children = labels.into_iter().chain(contents).collect();
-            node.focus = Some(state.next_focus());
-            node.stretch = stretch;
-            state.watch(&layout.selection, &mut node);
-            node
-        });
-
-        d.register::<Native<NavigationView>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let view = view.into_inner();
-            let mut node = Node::new(
-                Kind::NavBar {
-                    hidden: view.bar.hidden.clone(),
-                },
-                env,
-            );
-            node.children.push(ctx.dispatch(view.bar.title, env));
-            node.children.push(ctx.dispatch(view.content, env));
-            node.stretch = stretch;
-            state.watch(&view.bar.hidden, &mut node);
-            node
-        });
-
-        // ---- Containers ---------------------------------------------------
-
-        d.register::<Native<FixedContainer>>(|_state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let (layout, contents) = view.into_inner().into_inner();
-            let mut node = Node::new(Kind::Container(layout), env);
-            // Z-order: every child but the topmost renders behind later
-            // siblings. Marking them `ImageUnderlay` lets image nodes become
-            // real kitty placements below the text layer — that is what
-            // `background(image)` produces.
-            let last = contents.len().saturating_sub(1);
-            node.children = contents
-                .into_iter()
-                .enumerate()
-                .map(|(i, view)| {
-                    if i < last {
-                        let mut underlay = env.clone();
-                        underlay.insert(ImageUnderlay);
-                        ctx.dispatch(view, &underlay)
-                    } else {
-                        ctx.dispatch(view, env)
-                    }
-                })
-                .collect();
-            node.stretch = stretch;
-            node
-        });
-
-        d.register::<Native<LazyContainer>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let (layout, contents) = view.into_inner().into_inner();
-            let contents = SharedAnyViews::from(contents);
-            let children = Rc::new(RefCell::new(materialize(&contents, ctx, env)));
-
-            // Rebuild materialized children in place when the collection
-            // changes. Node state under the replaced range is discarded —
-            // the same trade-off `Dynamic` makes.
-            let children_slot = children.clone();
-            let contents_slot = contents.clone();
-            let env_slot = env.clone();
-            let dirty = state.dirty.clone();
-            let guard = contents.watch(.., move |_ctx, _change| {
-                *children_slot.borrow_mut() = materialize(&contents_slot, ctx, &env_slot);
-                dirty.set(true);
-            });
-
-            let mut node = Node::new(
-                Kind::Lazy(LazyState {
-                    layout,
-                    contents,
-                    children,
-                }),
-                env,
-            );
-            node.stretch = stretch;
-            node.guards.push(Box::new(guard));
-            node
-        });
-
-        d.register::<Native<Dynamic>>(|state, ctx, view, env| {
-            let stretch = view.stretch_axis();
-            let slot = Rc::new(RefCell::new(Node::empty(env)));
-            let slot_in_hook = slot.clone();
-            let env_in_hook = env.clone();
-            let dirty = state.dirty.clone();
-            view.into_inner().connect(move |new_view| {
-                *slot_in_hook.borrow_mut() = ctx.dispatch(new_view.into_value(), &env_in_hook);
-                dirty.set(true);
-            });
-            let mut node = Node::new(Kind::Dynamic(slot), env);
-            node.stretch = stretch;
-            node
-        });
-
-        // ---- Metadata ------------------------------------------------------
-
-        d.register::<Metadata<Environment>>(|_state, ctx, metadata, _env| {
-            ctx.dispatch(metadata.content, &metadata.value)
-        });
-
-        d.register::<Metadata<LayoutPriority>>(|_state, ctx, metadata, env| {
-            let mut node = ctx.dispatch(metadata.content, env);
-            node.priority = metadata.value.get();
-            node
-        });
-
-        d.register::<Metadata<Retain>>(|_state, ctx, metadata, env| {
-            let mut node = ctx.dispatch(metadata.content, env);
-            node.retained.push(metadata.value);
-            node
-        });
-
-        d.register::<Metadata<LifeCycleHook>>(|state, ctx, metadata, env| {
-            // `Appear` runs after the first drawn frame; `Disappear` hooks are
-            // retained on the node and would need a drop-env to run — the TUI
-            // experiment keeps them alive but never fires them.
-            if metadata.value.lifecycle() == LifeCycle::Appear {
-                state.appear.push((metadata.value, env.clone()));
-            }
-            ctx.dispatch(metadata.content, env)
-        });
-
-        // `.focused(binding)` — two-way focus: the event loop writes the
-        // binding when the subtree gains/loses focus (`sync_focused`), and a
-        // `true` write queues a request to move focus to its first focusable
-        // descendant.
-        d.register::<Metadata<Focused>>(|state, ctx, metadata, env| {
-            let mut node = ctx.dispatch(metadata.content, env);
-            let binding = metadata.value.0;
-            let mut ids = Vec::new();
-            node.collect_focus(&mut ids);
-            if let Some(&id) = ids.first() {
-                let queue = state.focus_requests.clone();
-                let dirty = state.dirty.clone();
-                node.guards.push(Box::new(binding.watch(move |ctx| {
-                    if *ctx.value() {
-                        queue.borrow_mut().push(id);
-                        dirty.set(true);
-                    }
-                })));
-            }
-            node.focus_signal = Some(binding);
-            node
-        });
-
-        // `.offset(x, y)` — a visual translation; applied in `set_frame`.
-        d.register::<Metadata<Offset>>(|_state, ctx, metadata, env| {
-            let node = ctx.dispatch(metadata.content, env);
-            node.offset
-                .set((metadata.value.x.snapshot(), metadata.value.y.snapshot()));
-            node
-        });
-
-        // Accessibility metadata is recorded semantics: a terminal has no
-        // screen reader, so it passes straight through to the content. The
-        // remaining metadata keys are visual or platform semantics with no
-        // terminal realization — a cell grid has no shadows, rotations, drag
-        // sessions, context menus, or HDR — so they are caught and ignored
-        // rather than panicking inside `Metadata::body`.
-        macro_rules! passthrough {
-            ($($ty:ty),* $(,)?) => {
-                $(d.register::<Metadata<$ty>>(|_state, ctx, metadata, env| {
-                    ctx.dispatch(metadata.content, env)
-                });)*
-            };
-        }
-        passthrough!(
-            AccessibilityLabel,
-            AccessibilityValue,
-            AccessibilityIdentifier,
-            AccessibilityRole,
-            AccessibilityHidden,
-            AccessibilityChildren,
-            AccessibilityState,
-            AccessibilityStateSignal,
-            OnEvent,
-            GestureObserver,
-            // Visual effects without a cell-grid realization.
-            Opacity,
-            Rotation,
-            Scale,
-            Shadow,
-            ClipShape,
-            Background,
-            MaterialBackground,
-            Border,
-            HighDynamicRange,
-            StandardDynamicRange,
-            // Interaction semantics a terminal cannot express.
-            Cursor,
-            Draggable,
-            DropDestination,
-            Hittable,
-            ContextMenu,
-            ResolvedContextMenu,
-            SecureFlag,
-            IgnoreSafeArea,
-            // Navigation chrome wiring.
-            NavigationLinkHint,
-            NavigationTransitionDestination,
-            NavigationTransitionSource,
-        );
-
-        // `IgnorableMetadata<T>` unwraps itself in `body`, so it never needs a
-        // handler.
     }
 }
 
-fn materialize(contents: &SharedAnyViews<AnyView>, ctx: TuiCtx, env: &Environment) -> Vec<Node> {
+fn materialize(
+    contents: &SharedAnyViews<Child<TuiBackend>>,
+    backend: &mut TuiBackend,
+    env: &Environment,
+) -> Vec<Node> {
     let snapshot = contents.snapshot();
-    (snapshot.range())
+    snapshot
+        .range()
         .filter_map(|index| snapshot.get_view(index))
-        .map(|view| ctx.dispatch(view, env))
+        .map(|view| view.realize(backend, env, ()))
         .collect()
 }
