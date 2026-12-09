@@ -2,24 +2,39 @@
 name = "waterui-tui"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "Experimental terminal (TUI) backend for WaterUI"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
 waterui-core = "0.5.1"
-waterui-backend-core = { version = "0.5.2", default-features = false }
+waterui-backend-core = { version = "0.5.2", default-features = false, features = [
+    "runtime",
+    "toggle",
+    "slider",
+    "stepper",
+    "text-field",
+    "secure-field",
+    "navigation",
+    "link",
+    "gpu",
+    "cpu",
+    "canvas",
+] }
+waterui-accessibility = "0.5.1"
+waterui-animation = "0.5.1"
+waterui-capture = { version = "0.5.1", default-features = false }
+waterui-interaction = "0.5.1"
+waterui-structural-transition = "0.5.1"
 waterui-layout = "0.5.1"
 waterui-text = "0.5.1"
 waterui-controls = "0.5.1"
 waterui-graphics = { version = "0.5.1", default-features = false, features = ["cpu", "gpu"] }
-waterui-icon = "0.5.1"
-waterui-internal = { version = "0.5.1", default-features = false }
 waterui-form = "0.5.1"
 waterui-navigation = "0.5.1"
-waterui-shape = "0.5.1"
-nami = "0.12"
+waterui-shape = { version = "0.5.1", default-features = false }
+nami = "0.14"
 executor-core = { version = "0.7.1", features = ["std"] }
 native-executor = "0.8.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "scrolling-regions"] }
@@ -43,23 +58,29 @@ futures-lite = "2.6.1"
 shell-escape = "0.1"
 strip-ansi-escapes = "0.2.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+waterui-internal = { version = "0.5.1", default-features = false }
 waterui-text = { version = "0.5.1", features = ["markdown"] }
 
-# This repository develops against the WaterUI checkout next door; the patch
-# table is what keeps the version requirements above resolving to it. A
-# consumer that pins `waterui-tui` by git supplies its own `[patch]` — the
-# `water` CLI writes one into the generated crate.
+# Track water-rs/waterui `main` between releases; `Cargo.lock` records the
+# exact commit. A consumer that pins `waterui-tui` supplies its own `[patch]`.
 [patch.crates-io]
-aither-acp = { path = "../../aither/acp" }
-aither-mcp = { path = "../../aither/mcp" }
-waterui-core = { path = "../../waterui/core" }
-waterui-backend-core = { path = "../../waterui/backends/core" }
-waterui-layout = { path = "../../waterui/components/foundation/layout" }
-waterui-text = { path = "../../waterui/components/foundation/text" }
-waterui-controls = { path = "../../waterui/components/foundation/controls" }
-waterui-graphics = { path = "../../waterui/components/visual/graphics" }
-waterui-icon = { path = "../../waterui/components/foundation/icon" }
-waterui-internal = { path = "../../waterui/src" }
-waterui-form = { path = "../../waterui/components/foundation/form" }
-waterui-navigation = { path = "../../waterui/components/foundation/navigation" }
-waterui-shape = { path = "../../waterui/components/foundation/shape" }
+waterui-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-backend-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-accessibility = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-animation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-capture = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-interaction = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-structural-transition = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-layout = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-text = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-controls = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-graphics = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-internal = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-form = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-navigation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-shape = { git = "https://github.com/water-rs/waterui", branch = "main" }
+suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
+shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
+wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
+waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }

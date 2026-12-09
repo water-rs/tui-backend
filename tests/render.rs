@@ -7,9 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nami::{Binding, Signal, SignalExt, binding};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use waterui_controls::link::link;
 use waterui_controls::{button, toggle};
 use waterui_core::{Environment, Str, View};
-use waterui_internal::component::link::link;
 use waterui_layout::stack::vstack;
 use waterui_text::styled::StyledStr;
 use waterui_text::text::text;
@@ -120,10 +120,14 @@ fn vstack_places_children_vertically() {
     let mut fixture = Fixture::new(view, 40, 5);
     let out = fixture.draw(40, 5);
     let lines: Vec<&str> = out.lines().collect();
-    // vstack centers children horizontally and stacks them on successive rows.
-    assert!(lines[0].contains("first"), "got:\n{out}");
-    assert!(lines[1].contains("second"), "got:\n{out}");
-    assert!(lines[2].contains("third"), "got:\n{out}");
+    // vstack centers its children block inside oversized bounds and stacks them on successive rows.
+    let first = lines.iter().position(|line| line.contains("first"));
+    let second = lines.iter().position(|line| line.contains("second"));
+    let third = lines.iter().position(|line| line.contains("third"));
+    assert!(
+        matches!((first, second, third), (Some(a), Some(b), Some(c)) if b == a + 1 && c == b + 1),
+        "got:\n{out}"
+    );
 }
 
 #[test]
@@ -154,7 +158,7 @@ fn button_renders_chrome_and_activates() {
 #[test]
 fn pointer_shape_reports_button_and_field() {
     use waterui_controls::field;
-    let text_value = binding(Str::from_static(""));
+    let text_value: Binding<Str> = binding(Str::from_static(""));
     let view = vstack((
         text("plain"),
         button("Bump").action(|| {}),
@@ -219,17 +223,23 @@ fn spacer_pushes_apart() {
 
 #[test]
 fn divider_draws_rule() {
-    use waterui_layout::divider::Divider;
+    use waterui_controls::divider::Divider;
     let view = vstack((text("a"), Divider, text("b"))).spacing(0.0);
     let mut fixture = Fixture::new(view, 40, 5);
     let out = fixture.draw(40, 5);
-    assert!(out.lines().nth(1).unwrap().contains('─'), "got:\n{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    let row_a = lines.iter().position(|line| line.contains('a'));
+    let row_b = lines.iter().position(|line| line.contains('b'));
+    assert!(
+        matches!((row_a, row_b), (Some(a), Some(b)) if b == a + 2 && lines[a + 1].contains('─')),
+        "got:\n{out}"
+    );
 }
 
 #[test]
 fn styled_str_maps_bold_and_color() {
     use ratatui::style::Modifier;
-    let styled = StyledStr::plain("bold").bold();
+    let styled = StyledStr::plain("bold").bold(true);
     let mut fixture = Fixture::new(text(styled), 20, 3);
     fixture.draw(20, 3);
 
@@ -311,7 +321,7 @@ fn background_child_is_marked_as_image_underlay() {
 #[test]
 fn text_field_edits_binding() {
     use waterui_controls::field;
-    let value = binding(Str::from_static(""));
+    let value: Binding<Str> = binding(Str::from_static(""));
     let view = field("Name", &value);
     let mut fixture = Fixture::new(view, 40, 5);
 
@@ -365,7 +375,7 @@ fn hit_testing_finds_focusable() {
 #[test]
 fn slider_arrows_and_track_click() {
     use waterui_controls::slider::slider;
-    let value = binding(0.5f64);
+    let value: Binding<f64> = binding(0.5);
     let view = slider("Vol", &value);
     let mut fixture = Fixture::new(view, 40, 3);
 
@@ -395,8 +405,8 @@ fn slider_arrows_and_track_click() {
 #[test]
 fn stepper_increments_with_keys_and_clicks() {
     use waterui_controls::stepper::stepper;
-    let value = binding(0i32);
-    let view = stepper("Qty", &value).range(0..=9);
+    let value: Binding<i64> = binding(0);
+    let view = stepper("Qty", &value).range(0i64..=9i64);
     let mut fixture = Fixture::new(view, 30, 3);
 
     let out = fixture.draw(30, 3);
@@ -419,7 +429,7 @@ fn stepper_increments_with_keys_and_clicks() {
 
 #[test]
 fn progress_renders_linear_circular_and_loading() {
-    use waterui_internal::component::progress::{loading, progress};
+    use waterui_controls::progress::{loading, progress};
 
     let mut fixture = Fixture::new(progress(0.5), 30, 2);
     let out = fixture.draw(30, 2);
@@ -505,10 +515,10 @@ fn tabs_render_labels_and_switch() {
     let selection = binding(0i32);
     let view = Tabs::new(
         &selection,
-        vec![
-            Tab::new(0, "One", || NavigationView::new("", text("first-page"))),
-            Tab::new(1, "Two", || NavigationView::new("", text("second-page"))),
-        ],
+        (
+            Tab::new("One", || NavigationView::new("", text("first-page"))).tag(0),
+            Tab::new("Two", || NavigationView::new("", text("second-page"))).tag(1),
+        ),
     );
     let mut fixture = Fixture::new(view, 40, 6);
 
@@ -528,7 +538,7 @@ fn tabs_render_labels_and_switch() {
 #[test]
 fn offset_metadata_shifts_rendering() {
     use waterui_core::Metadata;
-    use waterui_internal::style::Offset;
+    use waterui_shape::style::Offset;
     let view = Metadata::new(text("moved"), Offset::new(3.0, 8.0));
     let mut fixture = Fixture::new(view, 20, 4);
     let out = fixture.draw(20, 4);
@@ -540,8 +550,8 @@ fn offset_metadata_shifts_rendering() {
 fn focused_binding_requests_focus() {
     use waterui_controls::field;
     use waterui_core::Metadata;
-    use waterui_internal::component::focus::Focused;
-    let text_value = binding(Str::from_static(""));
+    use waterui_interaction::focus::Focused;
+    let text_value: Binding<Str> = binding(Str::from_static(""));
     let focused = binding(false);
     let view = Metadata::new(field("Name", &text_value), Focused(focused.clone()));
     let mut fixture = Fixture::new(view, 40, 3);
@@ -552,22 +562,22 @@ fn focused_binding_requests_focus() {
     assert_eq!(requests, vec![chain[0]], "should request the field's id");
 }
 
-fn srgb(r: u8, g: u8, b: u8) -> waterui_graphics::WorkingColor {
-    waterui_graphics::color::Srgb::new(
+fn srgb(r: u8, g: u8, b: u8) -> waterui_graphics::Color {
+    waterui_graphics::Color::from(waterui_graphics::color::Srgb::new(
         f32::from(r) / 255.0,
         f32::from(g) / 255.0,
         f32::from(b) / 255.0,
-    )
-    .resolve()
+    ))
 }
 
 #[test]
 fn linear_gradient_interpolates_per_cell() {
+    use waterui_core::layout::UnitPoint;
     use waterui_graphics::Gradient;
     let view = Gradient::linear(
         vec![(0.0, srgb(255, 0, 0)), (1.0, srgb(0, 0, 255))],
-        [0.0, 0.5],
-        [1.0, 0.5],
+        UnitPoint::new(0.0, 0.5),
+        UnitPoint::new(1.0, 0.5),
     );
     let mut fixture = Fixture::new(view, 4, 2);
     let buf = fixture.render_buf(4, 2);
@@ -592,14 +602,15 @@ fn linear_gradient_interpolates_per_cell() {
 
 #[test]
 fn gradient_sample_respects_geometry() {
-    use waterui_graphics::Gradient;
+    use waterui_core::layout::UnitPoint;
+    use waterui_graphics::{Gradient, MeshGradient};
     use waterui_tui::gradient::sample;
 
     // Vertical linear: top is red, bottom is blue.
     let linear = Gradient::linear(
         vec![(0.0, srgb(255, 0, 0)), (1.0, srgb(0, 0, 255))],
-        [0.5, 0.0],
-        [0.5, 1.0],
+        UnitPoint::new(0.5, 0.0),
+        UnitPoint::new(0.5, 1.0),
     );
     let top = sample(&linear, 0.5, 0.01);
     let bottom = sample(&linear, 0.5, 0.99);
@@ -615,7 +626,7 @@ fn gradient_sample_respects_geometry() {
     // Radial: center is red, outside is blue.
     let radial = Gradient::radial(
         vec![(0.0, srgb(255, 0, 0)), (1.0, srgb(0, 0, 255))],
-        [0.5, 0.5],
+        UnitPoint::new(0.5, 0.5),
         0.0,
         0.5,
     );
@@ -630,38 +641,38 @@ fn gradient_sample_respects_geometry() {
         "corner should be blue: {corner:?}"
     );
 
-    // A mesh gradient never reaches `sample`; constructing one is fine but
-    // it dispatches through the scene/engine path instead.
-    let _mesh = Gradient::mesh(
+    // A mesh gradient renders through the canvas/scene path instead of `sample`.
+    let _mesh = MeshGradient::new(
         2,
         2,
         vec![
-            ([0.0, 0.0], srgb(255, 0, 0)),
-            ([1.0, 0.0], srgb(0, 255, 0)),
-            ([0.0, 1.0], srgb(0, 0, 255)),
-            ([1.0, 1.0], srgb(255, 255, 0)),
+            srgb(255, 0, 0),
+            srgb(0, 255, 0),
+            srgb(0, 0, 255),
+            srgb(255, 255, 0),
         ],
-        true,
     );
 }
 
 /// A `GpuContent` that clears the frame to solid red — exercises the same
-/// `Native<GpuContentView>` path `waterui_image` content takes.
+/// `GpuContentLeaf` path GPU-backed views take.
 struct ClearContent;
 
 impl waterui_graphics::GpuContent for ClearContent {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &waterui_graphics::gpu::Context<'_>) {}
 
     fn render(&mut self, frame: &mut waterui_graphics::gpu::Frame<'_>) {
-        use waterui_graphics::wgpu;
+        use waterui_graphics::gpu::wgpu;
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::RED),
@@ -672,13 +683,13 @@ impl waterui_graphics::GpuContent for ClearContent {
                 ..Default::default()
             });
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 
 #[test]
 fn gpu_surface_rasterizes_into_half_blocks() {
-    let view = waterui_graphics::GpuContentView::new(ClearContent);
+    let view = waterui_graphics::GpuView::new(ClearContent);
     let mut fixture = Fixture::new(view, 4, 2);
     let buf = fixture.render_buf(4, 2);
 

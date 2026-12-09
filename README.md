@@ -2,11 +2,11 @@
 
 Experimental terminal (TUI) backend for [WaterUI](https://github.com/water-rs/waterui).
 
-Maps WaterUI's declarative view tree onto a terminal cell grid: views dispatch
-into a retained node tree, measure and place with the shared `waterui-layout`
-algorithms in logical points, then quantize to whole cells (8pt = 1 row, 1pt =
-1 column) and draw with [ratatui](https://ratatui.rs). Input comes from
-[crossterm](https://github.com/crossterm-rs/crossterm).
+Maps WaterUI's declarative view tree onto a terminal cell grid: views realize
+into a retained node tree through `NativeBackend`, measure and place with the
+shared `waterui-layout` algorithms in logical points, then quantize to whole
+cells (8pt = 1 row, 1pt = 1 column) and draw with [ratatui](https://ratatui.rs).
+Input comes from [crossterm](https://github.com/crossterm-rs/crossterm).
 
 ## Status
 
@@ -14,21 +14,22 @@ Experiment — not integrated into the WaterUI CLI, not published.
 
 Supported: `Text`/`StyledStr` (styled spans, alignment, `line_limit`), all
 `Layout`-driven containers (`vstack`, `hstack`, `padding`, `frame`, `spacer`,
-scroll-less `LazyContainer`), `Button`, `Toggle`, `TextField`, `SecureField`,
-`Slider`, `Stepper`, `Progress` (linear `█░` bar, `◔◑◕●` circular, braille
-spinner for `loading()`), `ScrollView` (viewport clipping, `┃` scrollbar,
-wheel and `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End`, `ScrollController`),
-`Tabs` (label bar, `←`/`→` switching, per-tab navigation), `NavigationView`
-(title bar + rule), `Divider`, `Color` fills, `Gradient`
-(linear/radial/angular), `GpuSurface` content (images, mesh gradients, shader
-surfaces), `Metadata<Environment>`/`LayoutPriority`/`Retain`/
-`LifeCycleHook(Appear)`, `Focused` two-way focus binding, `Offset` visual
-translation, `Dynamic` subtree rebuilds, keyboard focus (`Tab`/`Shift-Tab`,
-`Enter`/`Space`), mouse click/drag/wheel, terminal resize, theme color tokens.
+scroll-less `LazyContainer`), `Button`, `Link` (OSC 8 hyperlinks), `Disclosure`,
+`Toggle`, `TextField`, `SecureField`, `Slider`, `Stepper`, `Progress` (linear
+`█░` bar, `◔◑◕●` circular, braille spinner for `loading()`), `ScrollView`
+(viewport clipping, `┃` scrollbar, wheel and `↑`/`↓`/`PageUp`/`PageDown`/
+`Home`/`End`, `ScrollController`), `Tabs` (label bar, `←`/`→` switching,
+per-tab navigation), `NavigationView` (title bar + rule), `Divider`, `Color`
+fills, `Gradient` (linear/radial/angular), `GpuView` and `Canvas` content
+(images, mesh gradients, shader surfaces, vector scenes),
+`Metadata<Environment>`/`LayoutPriority`/`Retain`/`LifeCycleHook(Appear)`,
+`Focused` two-way focus binding, `Offset` visual translation, `Dynamic` subtree
+rebuilds, keyboard focus (`Tab`/`Shift-Tab`, `Enter`/`Space`), mouse
+click/drag/wheel, terminal resize, theme color tokens.
 
-All other `MetadataKey`s are registered as pass-through so common modifiers
+Other `MetadataKey` wrappers pass through their child so common modifiers
 (`.opacity()`, `.shadow()`, `.rotation()`, `.context_menu()`, safe-area,
-navigation hints, HDR flags, drag/drop, cursor, secure-flag) dispatch without
+navigation hints, HDR flags, drag/drop, cursor, secure-flag) realize without
 panicking; they simply have no visual realization on a cell grid.
 
 **Gradients** are sampled per cell in the gradient's normalized space and
@@ -47,9 +48,8 @@ over the cell underneath. Rasterization is a snapshot: animated `GpuView`s
 show their first frame. Hosts without a usable GPU adapter draw a `[gpu]`
 placeholder instead of panicking.
 
-Not supported (by design): video, maps, web views, canvas — a terminal has no
-such primitives. `SystemIcon` renders as a `[name]` placeholder since no OS
-symbol catalog exists on a terminal.
+Not supported (by design): video, camera preview, maps, web views — a terminal
+has no such primitives.
 
 ## Try it
 
@@ -78,10 +78,11 @@ fn main() -> std::io::Result<()> {
 ```
 
 For embedding, drive `TuiRenderer` + `Node` directly: `dispatch` a view into a
-root `Node`, call `Node::set_frame` per resize, `Node::render` into a ratatui
-`Buffer`, forward key/mouse events to `Node::handle_key`/`Node::mouse`/
-`Node::scroll_at`, drain `TuiRenderer::take_focus_requests` and feed
-`Node::sync_focused`, and watch `TuiRenderer::dirty()` for redraw requests.
+root `Node` (or use `TuiBackend` with `waterui_backend_core::Realize`), call
+`Node::set_frame` per resize, `Node::render` into a ratatui `Buffer`, forward
+key/mouse events to `Node::handle_key`/`Node::mouse`/`Node::scroll_at`, drain
+`TuiRenderer::take_focus_requests` and feed `Node::sync_focused`, and watch
+`TuiRenderer::dirty()` for redraw requests.
 
 ## Layout contract
 

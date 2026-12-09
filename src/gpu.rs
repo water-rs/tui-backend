@@ -1,11 +1,11 @@
 //! Terminal rendering of GPU and scene content (images, mesh gradients,
 //! shader surfaces, canvases).
 //!
-//! `GpuContentView` content only speaks wgpu, so the backend rasterizes it
+//! `GpuContentLeaf` content only speaks wgpu, so the backend rasterizes it
 //! through a persistent [`GpuContentRenderer`] on the shared [`GpuRuntime`]
-//! and copies the presented texture back each frame. `SceneView` content
-//! records into a Cherenkov engine, so it renders through a CPU
-//! [`OffscreenRenderer`] — the same raster feeds every terminal path either
+//! and copies the presented texture back each frame. `CanvasView` and
+//! `ShaderPaintView` record into a Cherenkov engine, so they render through a
+//! CPU `Engine<Raster>` — the same raster feeds every terminal path either
 //! way. On kitty terminals the pixels are transmitted once onto a stable
 //! image id and bound to the grid with unicode placeholders — resizes only
 //! update the placement, never retransmit pixels, and the node deletes the
@@ -30,13 +30,17 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 use waterui_core::Environment;
-use waterui_graphics::cherenkov::{Display, FrameTime, Next};
-use waterui_graphics::cherenkov_cpu::Raster;
-use waterui_graphics::gpu::GpuContentRenderer;
-use waterui_graphics::wgpu;
-use waterui_graphics::{
-    GpuContentView, GpuRuntime, OffscreenRenderer, OffscreenSize, RedrawHandle, SceneView,
+use waterui_graphics::backend::cherenkov::{
+    Display, Engine, FrameRate, FrameTime, Next, Offscreen, OffscreenFormat, Surface,
 };
+use waterui_graphics::backend::cherenkov_cpu::{Raster, RasterConfig};
+use waterui_graphics::backend::draw::Instant;
+use waterui_graphics::backend::{
+    CanvasSession, CanvasView, GpuContentLeaf, HeldResources, NextFrame, SceneCaps, SceneFrame,
+    SceneResources, SceneUpdate, ShaderPaintScene, ShaderPaintSession,
+};
+use waterui_graphics::gpu::{GpuContentRenderer, wgpu};
+use waterui_graphics::{GpuRuntime, OffscreenImage, OffscreenSize, RedrawHandle, ShaderPaintView};
 
 use crate::kitty::{KittyChannel, KittyImage, draw_placeholders};
 use crate::style::{Theme, cell_under, composite_rgb8};
@@ -87,13 +91,14 @@ struct Placed {
 
 /// The leaf waiting for its first frame.
 enum Pending {
-    Gpu(GpuContentView),
-    Scene(SceneView),
+    Gpu(GpuContentLeaf),
+    Canvas(CanvasView),
+    ShaderPaint(ShaderPaintScene),
 }
 
-/// A retained `GpuContentView` renderer presenting into an owned texture.
+/// A retained `GpuContentLeaf` renderer presenting into an owned texture.
 struct GpuSession {
-    view: GpuContentView,
+    view: GpuContentLeaf,
     renderer: GpuContentRenderer,
     /// Target `present` draws into and `readback_frame` copies out.
     texture: wgpu::Texture,
@@ -103,16 +108,64 @@ struct GpuSession {
     stride: u32,
 }
 
+/// Retained CPU rasterizer for `CanvasView` and `ShaderPaintScene`.
+struct CpuSceneHost {
+    engine: Rc<Engine<Raster>>,
+    resources: SceneResources,
+    surface: Surface<Raster>,
+    size: OffscreenSize,
+}
+
+impl CpuSceneHost {
+    fn new(size: OffscreenSize) -> Result<Self, String> {
+        let engine =
+            Rc::new(Engine::<Raster>::new(RasterConfig::default()).map_err(|e| e.to_string())?);
+        let resources = <Raster as SceneCaps>::resources(Rc::clone(&engine));
+        let surface = engine
+            .surface(
+                Offscreen::new((size.width(), size.height()), OffscreenFormat::LinearF16),
+                || {},
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            engine,
+            resources,
+            surface,
+            size,
+        })
+    }
+
+    fn finish_frame(&self) -> Result<Raster8, String> {
+        self.engine.wait_pending_shaders();
+        self.engine
+            .render(FrameTime::now())
+            .map_err(|e| e.to_string())?;
+        let readback = self.surface.readback().map_err(|e| e.to_string())?;
+        let image = OffscreenImage::from_readback(&readback);
+        Ok(Raster8 {
+            width: image.width(),
+            height: image.height(),
+            rgba8: image.premultiplied_rgba8(),
+        })
+    }
+}
+
 /// The retained renderer installed by the first draw.
 enum Session {
-    /// `GpuContentView` content presented into an owned texture.
+    /// `GpuContentLeaf` content presented into an owned texture.
     Gpu(Box<GpuSession>),
-    /// `SceneView` content rendered by the CPU raster engine.
-    Scene {
-        view: SceneView,
-        renderer: OffscreenRenderer<Raster>,
-        /// The pixel target `render` draws into and reads back.
-        size: OffscreenSize,
+    /// `CanvasView` content rendered by the CPU raster engine.
+    Canvas {
+        view: CanvasView,
+        session: CanvasSession,
+        host: CpuSceneHost,
+    },
+    /// `ShaderPaintScene` content rendered by the CPU raster engine.
+    ShaderPaint {
+        view: ShaderPaintScene,
+        session: ShaderPaintSession,
+        held: Option<HeldResources>,
+        host: CpuSceneHost,
     },
 }
 
@@ -130,7 +183,7 @@ pub struct GpuState {
     /// reach the event loop between frames.
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Set by the `RedrawHandle`/scene invalidator when content asks for a
-    /// frame; consumed by `pump`.
+    /// frame; consumed by `pump`. Starts `true` so the first draw renders a frame.
     requested: Arc<AtomicBool>,
     /// The engine's answer for when the content next needs a frame.
     next: RefCell<Next>,
@@ -146,11 +199,11 @@ pub struct GpuState {
 }
 
 impl GpuState {
-    /// Creates GPU-backed state for a `GpuContentView`. `runtime` is `None`
+    /// Creates GPU-backed state for a `GpuContentLeaf`. `runtime` is `None`
     /// when the terminal host has no usable GPU adapter; the node then draws
     /// a placeholder marker.
     pub fn new(
-        view: GpuContentView,
+        view: GpuContentLeaf,
         runtime: Option<GpuRuntime>,
         env: &Environment,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -159,15 +212,32 @@ impl GpuState {
         Self::pending(Pending::Gpu(view), runtime, env, waker, animated)
     }
 
-    /// Creates raster state for a `SceneView`; the CPU raster engine needs
+    /// Creates raster state for a `CanvasView`; the CPU raster engine needs
     /// no GPU adapter.
-    pub fn scene(
-        view: SceneView,
+    pub fn canvas(
+        view: CanvasView,
         env: &Environment,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
         animated: Rc<Cell<u32>>,
     ) -> Self {
-        Self::pending(Pending::Scene(view), None, env, waker, animated)
+        Self::pending(Pending::Canvas(view), None, env, waker, animated)
+    }
+
+    /// Creates raster state for a `ShaderPaintView`; the CPU raster engine
+    /// needs no GPU adapter.
+    pub fn shader_paint(
+        view: ShaderPaintView,
+        env: &Environment,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        animated: Rc<Cell<u32>>,
+    ) -> Self {
+        Self::pending(
+            Pending::ShaderPaint(ShaderPaintScene::new(view)),
+            None,
+            env,
+            waker,
+            animated,
+        )
     }
 
     fn pending(
@@ -183,7 +253,7 @@ impl GpuState {
             runtime,
             env: env.clone(),
             waker,
-            requested: Arc::new(AtomicBool::new(false)),
+            requested: Arc::new(AtomicBool::new(true)),
             next: RefCell::new(Next::Idle),
             animated,
             animating: Cell::new(false),
@@ -226,13 +296,13 @@ impl GpuState {
                 };
                 let content = view.take_engine_content();
                 let (texture, buffer, stride) = readback_target(runtime, size);
-                match GpuContentRenderer::new(
+                match pollster::block_on(GpuContentRenderer::new(
                     runtime,
                     runtime.context(),
                     content,
                     size,
                     RedrawHandle::new(self.wake()),
-                ) {
+                )) {
                     Ok(renderer) => {
                         *self.session.borrow_mut() = Some(Session::Gpu(Box::new(GpuSession {
                             view,
@@ -248,19 +318,32 @@ impl GpuState {
                     }
                 }
             }
-            Pending::Scene(view) => match OffscreenRenderer::<Raster>::cpu() {
-                Ok(renderer) => {
-                    let mut view = view;
-                    view.content_mut()
-                        .set_invalidator(Some(Rc::new(self.wake())));
-                    *self.session.borrow_mut() = Some(Session::Scene {
+            Pending::Canvas(view) => match CpuSceneHost::new(size) {
+                Ok(host) => {
+                    view.set_invalidator(Some(RedrawHandle::new(self.wake())));
+                    *self.session.borrow_mut() = Some(Session::Canvas {
                         view,
-                        renderer,
-                        size,
+                        session: CanvasSession::default(),
+                        host,
                     });
                 }
                 Err(error) => {
-                    tracing::warn!("scene offscreen renderer failed to start: {error}");
+                    tracing::warn!("canvas offscreen renderer failed to start: {error}");
+                    self.failed.set(true);
+                }
+            },
+            Pending::ShaderPaint(mut view) => match CpuSceneHost::new(size) {
+                Ok(host) => {
+                    view.set_invalidator(Some(RedrawHandle::new(self.wake())));
+                    *self.session.borrow_mut() = Some(Session::ShaderPaint {
+                        view,
+                        session: ShaderPaintSession::default(),
+                        held: None,
+                        host,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!("shader paint offscreen renderer failed to start: {error}");
                     self.failed.set(true);
                 }
             },
@@ -268,12 +351,8 @@ impl GpuState {
     }
 
     /// Renders the next frame into the raster when the session asks for it,
-    /// and retransmits onto the live kitty image. Animation only runs on
-    /// kitty — the other paths keep their first frame.
+    /// and retransmits onto the live kitty image.
     fn pump(&self) {
-        if self.env.get::<KittyChannel>().is_none() {
-            return;
-        }
         let mut session = self.session.borrow_mut();
         let Some(session) = session.as_mut() else {
             return;
@@ -284,14 +363,14 @@ impl GpuState {
             match session {
                 Session::Gpu(session) => {
                     session.view.frame();
-                    match session.renderer.present(
+                    match pollster::block_on(session.renderer.present(
                         &session.texture,
                         Display {
                             scale: 1.0,
                             headroom: 1.0,
                         },
                         FrameTime::now(),
-                    ) {
+                    )) {
                         Ok(next) => {
                             *self.next.borrow_mut() = next;
                             if let Some(raster) = readback_frame(
@@ -309,24 +388,75 @@ impl GpuState {
                         }
                     }
                 }
-                Session::Scene {
+                Session::Canvas {
                     view,
-                    renderer,
-                    size,
-                } => match renderer.render(view.content_mut(), *size, 1.0) {
-                    Ok(image) => {
-                        let raster = Raster8 {
-                            width: image.width,
-                            height: image.height,
-                            rgba8: image.premultiplied_rgba8(),
-                        };
-                        self.publish(&raster);
+                    session,
+                    host,
+                } => {
+                    let frame = SceneFrame::new(
+                        host.size.width() as f32,
+                        host.size.height() as f32,
+                        1.0,
+                        Instant::now(),
+                    );
+                    let next_frame = match view.prepare(session, &host.resources, frame) {
+                        SceneUpdate::Record => {
+                            let mut next = NextFrame::Idle;
+                            let content = host.surface.record(|recorder| {
+                                next = view.record(session, recorder, &host.resources, frame);
+                            });
+                            host.surface.update(|tx| {
+                                tx[host.surface.root()].content(content);
+                            });
+                            next
+                        }
+                        SceneUpdate::Retained { next } => next,
+                    };
+                    *self.next.borrow_mut() = next_from_scene(next_frame);
+                    match host.finish_frame() {
+                        Ok(raster) => self.publish(&raster),
+                        Err(error) => {
+                            tracing::warn!("canvas offscreen frame failed: {error}");
+                            self.failed.set(true);
+                        }
                     }
-                    Err(error) => {
-                        tracing::warn!("scene offscreen frame failed: {error}");
-                        self.failed.set(true);
+                }
+                Session::ShaderPaint {
+                    view,
+                    session,
+                    held,
+                    host,
+                } => {
+                    let frame = SceneFrame::new(
+                        host.size.width() as f32,
+                        host.size.height() as f32,
+                        1.0,
+                        Instant::now(),
+                    );
+                    let next_frame = match view.prepare(session, &host.resources, frame) {
+                        SceneUpdate::Record => {
+                            let mut next = NextFrame::Idle;
+                            let mut recording = host.resources.recording();
+                            let content = host.surface.record(|recorder| {
+                                next = view.record(session, recorder, &mut recording, frame);
+                            });
+                            *held = Some(recording.finish());
+                            host.surface.update(|tx| {
+                                tx[host.surface.root()].content(content);
+                            });
+                            next
+                        }
+                        SceneUpdate::Retained { next } => next,
+                    };
+                    *self.next.borrow_mut() = next_from_scene(next_frame);
+                    match host.finish_frame() {
+                        Ok(raster) => self.publish(&raster),
+                        Err(error) => {
+                            tracing::warn!("shader paint offscreen frame failed: {error}");
+                            self.failed.set(true);
+                        }
                     }
-                },
+                }
             }
         }
         // The session keeps the loop's frame timer alive while the view asks
@@ -584,6 +714,20 @@ impl GpuState {
                 buf.set_stringn(col, row, "▀", 1, Style::default().fg(fg).bg(bg));
             }
         }
+    }
+}
+
+fn next_from_scene(next: NextFrame) -> Next {
+    match next {
+        NextFrame::Idle => Next::Idle,
+        NextFrame::At(at) => Next::At {
+            time: at,
+            rate: FrameRate::SLOW,
+        },
+        NextFrame::Finite | NextFrame::Perpetual => Next::At {
+            time: Instant::now(),
+            rate: FrameRate::SLOW,
+        },
     }
 }
 

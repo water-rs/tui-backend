@@ -8,14 +8,14 @@
 //! environment entries.
 
 use nami::Computed;
+use waterui_controls::toggle::ToggleStyle;
 use waterui_core::Environment;
 use waterui_core::env::Store;
-use waterui_graphics::color::{
-    AccentColor, AccentContainerColor, AccentForegroundColor, BackgroundColor, BorderColor,
-    ColorScheme, ForegroundColor, MutedForegroundColor, SelectionContainerColor,
-    SelectionForegroundColor, Srgb, SurfaceColor, SurfaceVariantColor, TertiaryColor,
-    TertiaryContainerColor, WorkingColor,
+use waterui_graphics::color::token::{
+    Accent, AccentContainer, AccentForeground, Background, Border, Foreground, MutedForeground,
+    SelectionContainer, SelectionForeground, Surface, SurfaceVariant, Tertiary, TertiaryContainer,
 };
+use waterui_graphics::color::{ColorScheme, Srgb, WorkingColor};
 use waterui_text::font::{Body, Caption, FontSlot, Footnote, Headline, Subheadline, Title};
 
 fn color(red: u8, green: u8, blue: u8) -> Computed<WorkingColor> {
@@ -35,27 +35,24 @@ fn color(red: u8, green: u8, blue: u8) -> Computed<WorkingColor> {
 /// cell grid cannot express subtle elevation anyway, so the defaults bias
 /// toward legible foreground/accent contrast.
 pub fn install_terminal_theme(env: &mut Environment) {
-    env.insert(Store::<BackgroundColor, _>::new(color(24, 24, 28)));
-    env.insert(Store::<SurfaceColor, _>::new(color(38, 38, 44)));
-    env.insert(Store::<SurfaceVariantColor, _>::new(color(50, 50, 58)));
-    env.insert(Store::<BorderColor, _>::new(color(90, 90, 100)));
-    env.insert(Store::<ForegroundColor, _>::new(color(235, 235, 240)));
-    env.insert(Store::<MutedForegroundColor, _>::new(color(150, 150, 160)));
-    env.insert(Store::<AccentColor, _>::new(color(90, 160, 250)));
-    env.insert(Store::<AccentContainerColor, _>::new(color(40, 80, 140)));
-    env.insert(Store::<AccentForegroundColor, _>::new(color(10, 14, 20)));
-    env.insert(Store::<TertiaryColor, _>::new(color(180, 140, 250)));
-    env.insert(Store::<TertiaryContainerColor, _>::new(color(70, 50, 100)));
-    env.insert(Store::<SelectionContainerColor, _>::new(color(
-        60, 110, 180,
-    )));
-    env.insert(Store::<SelectionForegroundColor, _>::new(color(
-        245, 245, 250,
-    )));
+    env.insert(Store::<Background, _>::new(color(24, 24, 28)));
+    env.insert(Store::<Surface, _>::new(color(38, 38, 44)));
+    env.insert(Store::<SurfaceVariant, _>::new(color(50, 50, 58)));
+    env.insert(Store::<Border, _>::new(color(90, 90, 100)));
+    env.insert(Store::<Foreground, _>::new(color(235, 235, 240)));
+    env.insert(Store::<MutedForeground, _>::new(color(150, 150, 160)));
+    env.insert(Store::<Accent, _>::new(color(90, 160, 250)));
+    env.insert(Store::<AccentContainer, _>::new(color(40, 80, 140)));
+    env.insert(Store::<AccentForeground, _>::new(color(10, 14, 20)));
+    env.insert(Store::<Tertiary, _>::new(color(180, 140, 250)));
+    env.insert(Store::<TertiaryContainer, _>::new(color(70, 50, 100)));
+    env.insert(Store::<SelectionContainer, _>::new(color(60, 110, 180)));
+    env.insert(Store::<SelectionForeground, _>::new(color(245, 245, 250)));
 
     env.insert(Store::<ColorScheme, _>::new(Computed::constant(
         ColorScheme::Dark,
     )));
+    ToggleStyle::install_default(ToggleStyle::Checkbox, env);
 
     // Graphics bookkeeping: nodes allocate kitty image ids and queue protocol
     // bytes here; the event loop drains them into each presented frame.

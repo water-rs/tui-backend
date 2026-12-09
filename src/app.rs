@@ -25,8 +25,10 @@ use executor_core::async_task::{self, AsyncTask, Runnable};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
+use waterui_backend_core::app::{App, AppMenuBar, WindowSink, Windows};
+use waterui_backend_core::window::{Window, WindowChannel, WindowToolbar};
+use waterui_core::handler::ViewBuilder;
 use waterui_core::{Environment, View};
-use waterui_internal::app::App;
 
 use crate::kitty::KittyChannel;
 use crate::node::{DrawCtx, Node, PointerShape, screen_points};
@@ -71,14 +73,10 @@ pub fn run<V: View>(view: impl FnOnce() -> V) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns terminal I/O errors from `crossterm`/`ratatui`.
-pub fn run_app(app: impl FnOnce() -> App) -> io::Result<()> {
+pub fn run_app<W: Windows, M: AppMenuBar>(app: impl FnOnce() -> App<W, M>) -> io::Result<()> {
     let wake = init_executors();
-    let waterui_internal::app::AppParts {
-        mut windows,
-        menu_bar: _,
-        mut env,
-        ..
-    } = app().into_parts();
+    let (windows, parts) = app().into_parts().take_windows();
+    let mut env = parts.into_env();
     install_terminal_theme(&mut env);
     assert!(
         windows.len() == 1,
@@ -86,8 +84,41 @@ pub fn run_app(app: impl FnOnce() -> App) -> io::Result<()> {
          use a desktop backend for multi-window applications",
         windows.len()
     );
-    let window = windows.pop().expect("the main window exists");
-    run_inner(window.build_content(), env, wake)
+    let mut renderer = TuiRenderer::new();
+    {
+        let tx = wake.tx.clone();
+        renderer.set_waker(Arc::new(move || {
+            let _ = tx.send(Wake::Repaint);
+        }));
+    }
+    struct SingleWindow<'a> {
+        renderer: &'a mut TuiRenderer,
+        env: &'a Environment,
+        root: Option<Node>,
+    }
+    impl WindowSink for SingleWindow<'_> {
+        fn window<C: ViewBuilder, T: WindowToolbar>(&mut self, window: Window<C, T>) {
+            assert!(
+                self.root.is_none(),
+                "the TUI backend renders a single window"
+            );
+            self.root = Some(self.renderer.dispatch(window.build_content(), self.env));
+        }
+
+        fn channel<C: ViewBuilder, T: WindowToolbar>(&mut self, _channel: WindowChannel<C, T>) {
+            panic!(
+                "the TUI backend renders a single startup window and does not support dynamic window channels"
+            );
+        }
+    }
+    let mut sink = SingleWindow {
+        renderer: &mut renderer,
+        env: &env,
+        root: None,
+    };
+    windows.for_each(&mut sink);
+    let root = sink.root.expect("the main window exists");
+    run_loop(renderer, root, env, wake)
 }
 
 /// A wake-up for the event loop. Input arrives from a dedicated reader thread
@@ -121,13 +152,14 @@ struct WakeBus {
 fn init_executors() -> WakeBus {
     let (tx, rx) = mpsc::channel();
     let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
-    let _ =
-        executor_core::try_init_local_executor(waterui_internal::task::monitored_local_executor(
+    let _ = executor_core::try_init_local_executor(
+        waterui_backend_core::task::monitored_local_executor(
             TuiLocalExecutor {
                 wake_tx: tx.clone(),
             },
-            waterui_internal::task::RefreshRate::HEADLESS,
-        ));
+            waterui_backend_core::task::RefreshRate::HEADLESS,
+        ),
+    );
     WakeBus { tx, rx }
 }
 
@@ -167,8 +199,17 @@ fn run_inner(view: impl View, env: Environment, wake: WakeBus) -> io::Result<()>
             let _ = tx.send(Wake::Repaint);
         }));
     }
+    let root = renderer.dispatch(view, &env);
+    run_loop(renderer, root, env, wake)
+}
+
+fn run_loop(
+    mut renderer: TuiRenderer,
+    mut root: Node,
+    env: Environment,
+    wake: WakeBus,
+) -> io::Result<()> {
     let dirty = renderer.dirty();
-    let mut root = renderer.dispatch(view, &env);
 
     let mut guard = TerminalGuard::enter()?;
 
