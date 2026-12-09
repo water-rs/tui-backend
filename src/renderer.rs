@@ -189,12 +189,36 @@ impl NativeBackendFamily for TuiBackend {
     }
 }
 
-/// Offscreen renderer stub for `waterui_feature = "capture"`: a terminal cell
-/// grid has no RGBA pixel render target.
-#[cfg(waterui_feature = "capture")]
+/// Offscreen renderer that mounts WaterUI views onto a terminal cell grid and
+/// (with the `preview` feature) rasterizes them into RGBA pixel frames.
+#[cfg(any(waterui_feature = "capture", feature = "preview"))]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct TuiOffscreenRenderer;
 
-#[cfg(waterui_feature = "capture")]
+#[cfg(any(waterui_feature = "capture", feature = "preview"))]
+impl TuiOffscreenRenderer {
+    /// Creates a new offscreen TUI renderer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(all(waterui_feature = "capture", feature = "preview"))]
+impl waterui_capture::ViewRenderer for TuiOffscreenRenderer {
+    fn render_to_rgba<V: View>(
+        &self,
+        view: V,
+        env: &Environment,
+        request: waterui_capture::RenderRequest,
+    ) -> impl core::future::Future<
+        Output = Result<waterui_capture::RenderResult, waterui_capture::RenderError>,
+    > {
+        core::future::ready(crate::preview::render_view_to_rgba(view, env, request))
+    }
+}
+
+#[cfg(all(waterui_feature = "capture", not(feature = "preview")))]
 impl waterui_capture::ViewRenderer for TuiOffscreenRenderer {
     fn render_to_rgba<V: View>(
         &self,
@@ -205,8 +229,7 @@ impl waterui_capture::ViewRenderer for TuiOffscreenRenderer {
         Output = Result<waterui_capture::RenderResult, waterui_capture::RenderError>,
     > {
         core::future::ready(Err(waterui_capture::RenderError::Host(
-            "waterui-tui renders to a terminal cell grid and has no RGBA offscreen capture"
-                .to_owned(),
+            "enable the `preview` feature on `waterui-tui` for offscreen RGBA capture".to_owned(),
         )))
     }
 }

@@ -84,6 +84,11 @@ key/mouse events to `Node::handle_key`/`Node::mouse`/`Node::scroll_at`, drain
 `TuiRenderer::take_focus_requests` and feed `Node::sync_focused`, and watch
 `TuiRenderer::dirty()` for redraw requests.
 
+For headless offscreen rendering and `water preview --all --backend tui`,
+enable the optional `preview` feature (`TuiOffscreenRenderer` + `preview::run`),
+which rasterizes the terminal buffer into RGBA frames using Cherenkov's CPU
+engine and `waterui-text`'s system font collection.
+
 ## Layout contract
 
 | points | cells |

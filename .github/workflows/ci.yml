@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -52,20 +53,36 @@ jobs:
       # the pin or the action cannot quietly make this a second stable run.
       - name: Show the toolchain this job builds with
         run: rustc --version && cargo --version
-      # The shipped artifact is what MSRV bounds: dev-dependencies may
-      # legitimately require newer, so check the package targets only.
-      - run: cargo check --locked
+      # The shipped artifact is what MSRV bounds: dev-dependencies and the
+      # unpublished gallery crate may legitimately require newer, so check the
+      # package targets only.
+      - run: cargo check --locked -p waterui-tui
 
   check:
     name: Lint & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: minimal
+          runtime-fonts: "true"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: water-rs/stow@main
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo test --locked --doc
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p waterui-tui --all-targets --features preview -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p waterui-tui --features preview
+      - run: cargo test --workspace --locked --doc
+
+  gallery:
+    name: Visual Gallery
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    with:
+      backend: tui
+      platform: linux
+      path: gallery
+      artifact-name: tui-catalog-gallery
