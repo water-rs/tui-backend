@@ -63,6 +63,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: minimal
+          runtime-fonts: "true"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
